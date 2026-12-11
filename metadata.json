@@ -1,0 +1,6 @@
+{
+  "name": "WZFS ICT Grader",
+  "description": "Offline-first local Teacher Grading Workbench for WZFS ICT with per-grade Schoology rosters, OneDrive folder sync, ICT Core Values rubric, and Marks Log export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
