@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  EyeOff,
   FileText,
   FolderOpen,
   FolderUp,
@@ -80,6 +82,8 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
   const [expandedStudentKey, setExpandedStudentKey] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<PreviewableFile | null>(null);
   const [manualAliasSelection, setManualAliasSelection] = useState<Record<string, string>>({});
+  const [moveTargetByStudent, setMoveTargetByStudent] = useState<Record<string, string>>({});
+  const [bulkMoveTargetByGrade, setBulkMoveTargetByGrade] = useState<Record<string, string>>({});
 
   const fallbackFolderInputRef = useRef<HTMLInputElement>(null);
   const fallbackCsvInputRef = useRef<HTMLInputElement>(null);
@@ -90,23 +94,41 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
     [state.rosters]
   );
 
-  // Group upload logs by task_folder and detect grade
+  // Order grades in dropdowns so the active grade appears first, followed by the other classes
+  const orderedGrades = useMemo<Grade[]>(
+    () => [selectedGrade, ...GRADES.filter((g) => g !== selectedGrade)],
+    [selectedGrade]
+  );
+
+  // Active upload logs excluding dismissed entries, with effectiveTaskFolder from overrides
+  const activeUploadLogs = useMemo(() => {
+    const overrides = state.entryTaskOverrides || {};
+    const dismissed = state.dismissedUploadIds || {};
+    return state.uploadLogs
+      .filter((e) => !dismissed[e.id])
+      .map((e) => ({
+        entry: e,
+        effectiveTaskFolder: overrides[e.id] || e.taskFolder,
+      }));
+  }, [state.uploadLogs, state.entryTaskOverrides, state.dismissedUploadIds]);
+
+  // Group upload logs by effective task_folder and detect grade
   const taskFoldersByGrade = useMemo(() => {
     const map: Record<Grade, string[]> = { G8: [], G9: [], G10: [] };
     const seen = new Set<string>();
 
-    for (const entry of state.uploadLogs) {
-      if (seen.has(entry.taskFolder)) continue;
-      seen.add(entry.taskFolder);
+    for (const { entry, effectiveTaskFolder } of activeUploadLogs) {
+      if (seen.has(effectiveTaskFolder)) continue;
+      seen.add(effectiveTaskFolder);
       const g =
-        state.taskMeta[entry.taskFolder]?.grade ||
+        state.taskMeta[effectiveTaskFolder]?.grade ||
+        detectGradeFromString(effectiveTaskFolder) ||
         entry.detectedGrade ||
-        detectGradeFromString(entry.taskFolder) ||
         'G10';
-      map[g].push(entry.taskFolder);
+      map[g].push(effectiveTaskFolder);
     }
     return map;
-  }, [state.uploadLogs, state.taskMeta]);
+  }, [activeUploadLogs, state.taskMeta]);
 
   const availableTasks = taskFoldersByGrade[selectedGrade];
 
@@ -140,22 +162,33 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
     );
   }, [selectedTaskFolder, state.taskMeta, selectedGrade, gradingMode]);
 
-  // Match every upload log entry for the selected task folder to students in selectedGrade
-  const { submittedRows, missingRows, unmatchedGroups, needsConfirmRows } = useMemo(() => {
+  // Match every upload log entry for the selected task folder to students across all grades
+  const { submittedRows, missingRows, otherGradeRows, unmatchedGroups, needsConfirmRows } = useMemo(() => {
     const roster = state.rosters[selectedGrade];
     if (!selectedTaskFolder) {
       return {
         submittedRows: [] as RosterSubmissionRow[],
         missingRows: [] as RosterSubmissionRow[],
+        otherGradeRows: [] as RosterSubmissionRow[],
         unmatchedGroups: [] as UnmatchedGroup[],
-        needsConfirmRows: [] as { rawName: string; match: MatchResult }[],
+        needsConfirmRows: [] as { rawName: string; entries: UploadLogEntry[]; match: MatchResult }[],
       };
     }
 
-    const taskEntries = state.uploadLogs.filter((e) => e.taskFolder === selectedTaskFolder);
-    const filesByStudent = new Map<string, { entries: UploadLogEntry[]; match: MatchResult }>();
+    const taskEntries = activeUploadLogs
+      .filter((item) => item.effectiveTaskFolder === selectedTaskFolder)
+      .map((item) => item.entry);
+
+    const filesBySameGradeStudent = new Map<string, { entries: UploadLogEntry[]; match: MatchResult }>();
+    const filesByOtherGradeStudent = new Map<
+      string,
+      { student: SchoologyStudent; entries: UploadLogEntry[]; match: MatchResult }
+    >();
     const unmatchedMap = new Map<string, UnmatchedGroup>();
-    const needsConfirmMap = new Map<string, MatchResult>();
+    const needsConfirmMap = new Map<
+      string,
+      { rawName: string; entries: UploadLogEntry[]; match: MatchResult }
+    >();
 
     for (const entry of taskEntries) {
       const match = matchRawStudentName(
@@ -165,18 +198,45 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
         selectedGrade
       );
 
-      if (match.student && match.studentKey && match.student.grade === selectedGrade) {
-        const existing = filesByStudent.get(match.studentKey);
-        if (existing) {
-          existing.entries.push(entry);
-          if (match.confidence > existing.match.confidence) {
-            existing.match = match;
-          }
-        } else {
-          filesByStudent.set(match.studentKey, { entries: [entry], match });
-        }
+      if (match.student && match.studentKey) {
         if (match.needsConfirmation) {
-          needsConfirmMap.set(entry.studentRawName, match);
+          const existing = needsConfirmMap.get(entry.studentRawName);
+          if (existing) {
+            existing.entries.push(entry);
+          } else {
+            needsConfirmMap.set(entry.studentRawName, {
+              rawName: entry.studentRawName,
+              entries: [entry],
+              match,
+            });
+          }
+        }
+
+        if (match.student.grade === selectedGrade) {
+          const existing = filesBySameGradeStudent.get(match.studentKey);
+          if (existing) {
+            existing.entries.push(entry);
+            if (match.confidence > existing.match.confidence) {
+              existing.match = match;
+            }
+          } else {
+            filesBySameGradeStudent.set(match.studentKey, { entries: [entry], match });
+          }
+        } else if (!match.needsConfirmation) {
+          // Matched cleanly to a student in ANOTHER grade (wrong folder upload!)
+          const existing = filesByOtherGradeStudent.get(match.studentKey);
+          if (existing) {
+            existing.entries.push(entry);
+            if (match.confidence > existing.match.confidence) {
+              existing.match = match;
+            }
+          } else {
+            filesByOtherGradeStudent.set(match.studentKey, {
+              student: match.student,
+              entries: [entry],
+              match,
+            });
+          }
         }
       } else {
         const existing = unmatchedMap.get(entry.studentRawName);
@@ -196,7 +256,7 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
     const missing: RosterSubmissionRow[] = [];
 
     for (const student of roster) {
-      const bucket = filesByStudent.get(student.key);
+      const bucket = filesBySameGradeStudent.get(student.key);
       if (bucket && bucket.entries.length > 0) {
         const sorted = [...bucket.entries].sort((a, b) =>
           b.timestamp.localeCompare(a.timestamp)
@@ -219,16 +279,27 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
       }
     }
 
+    const otherGrade: RosterSubmissionRow[] = Array.from(filesByOtherGradeStudent.values()).map(
+      ({ student, entries, match }) => {
+        const sorted = [...entries].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        return {
+          student,
+          submitted: true,
+          files: sorted,
+          latestTimestamp: sorted[0]?.timestamp || null,
+          matchInfo: match,
+        };
+      }
+    );
+
     return {
       submittedRows: submitted,
       missingRows: missing,
+      otherGradeRows: otherGrade,
       unmatchedGroups: Array.from(unmatchedMap.values()),
-      needsConfirmRows: Array.from(needsConfirmMap.entries()).map(([rawName, match]) => ({
-        rawName,
-        match,
-      })),
+      needsConfirmRows: Array.from(needsConfirmMap.values()),
     };
-  }, [state.rosters, state.uploadLogs, state.aliases, allStudents, selectedGrade, selectedTaskFolder]);
+  }, [state.rosters, activeUploadLogs, state.aliases, allStudents, selectedGrade, selectedTaskFolder]);
 
   const displayedRows = useMemo(() => {
     if (statusFilter === 'submitted') return submittedRows;
@@ -364,9 +435,43 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
       },
     }));
     onNotify(
-      `Saved alias "${rawName}" → ${student ? student.fullName : studentKey}.`,
+      `Saved alias "${rawName}" → ${student ? `${student.fullName} (${student.grade})` : studentKey}.`,
       'success'
     );
+  };
+
+  const handleMoveEntriesToTask = (
+    entryIds: string[],
+    targetTaskFolder: string,
+    summaryLabel: string
+  ) => {
+    if (!targetTaskFolder || entryIds.length === 0) return;
+    onUpdateState((prev) => {
+      const nextOverrides = { ...(prev.entryTaskOverrides || {}) };
+      for (const id of entryIds) {
+        nextOverrides[id] = targetTaskFolder;
+      }
+      return {
+        ...prev,
+        entryTaskOverrides: nextOverrides,
+      };
+    });
+    onNotify(`Moved ${summaryLabel} to "${targetTaskFolder}".`, 'success');
+  };
+
+  const handleDismissEntries = (entryIds: string[], summaryLabel: string) => {
+    if (entryIds.length === 0) return;
+    onUpdateState((prev) => {
+      const nextDismissed = { ...(prev.dismissedUploadIds || {}) };
+      for (const id of entryIds) {
+        nextDismissed[id] = true;
+      }
+      return {
+        ...prev,
+        dismissedUploadIds: nextDismissed,
+      };
+    });
+    onNotify(`Dismissed ${summaryLabel} from this task folder.`, 'info');
   };
 
   const handleOpenPreview = (entry: UploadLogEntry, studentDisplayName: string) => {
@@ -621,55 +726,100 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
         </div>
       </div>
 
-      {/* Fuzzy / Unmatched Alias Confirmation Banner (if any need confirmation) */}
+      {/* Fuzzy / Unmatched Alias Confirmation Banner (supports assigning across ALL grades G8/G9/G10) */}
       {(unmatchedGroups.length > 0 || needsConfirmRows.length > 0) && (
         <div className="p-4 rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 space-y-2.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-300">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              Name Mapping Review ({unmatchedGroups.length + needsConfirmRows.length}) — Confirm once to save permanently in Alias Memory
+              Name Mapping Review ({unmatchedGroups.length + needsConfirmRows.length}) — Assign to any grade (G8 / G9 / G10) once to save permanently
             </span>
           </div>
 
           <div className="space-y-2">
-            {needsConfirmRows.map(({ rawName, match }) => (
-              <div
-                key={rawName}
-                className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900/60"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-slate-800 dark:text-slate-200">
-                    &ldquo;{rawName}&rdquo;
-                  </span>
-                  <span className="text-slate-400">→</span>
-                  <span className="font-medium text-slate-900 dark:text-slate-100">
-                    {match.student?.fullName} ({match.confidence}% match)
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  {match.studentKey && (
+            {needsConfirmRows.map(({ rawName, entries, match }) => {
+              const pickedKey =
+                manualAliasSelection[rawName] !== undefined
+                  ? manualAliasSelection[rawName]
+                  : match.studentKey || '';
+              return (
+                <div
+                  key={rawName}
+                  className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900/60"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                      &ldquo;{rawName}&rdquo;
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {entries.length} file{entries.length === 1 ? '' : 's'} ({entries[0]?.filename})
+                    </span>
+                    {match.student && (
+                      <span className="text-amber-700 dark:text-amber-400 font-medium">
+                        · Suggested: {match.student.fullName} ({match.student.grade}, {match.confidence}%)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={pickedKey}
+                      onChange={(e) =>
+                        setManualAliasSelection((prev) => ({
+                          ...prev,
+                          [rawName]: e.target.value,
+                        }))
+                      }
+                      className="px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 max-w-[260px]"
+                    >
+                      <option value="">Assign to any student (G8 / G9 / G10)...</option>
+                      {orderedGrades.map((g) => (
+                        <optgroup key={g} label={`Grade ${g.slice(1)}${g === selectedGrade ? ' (Current)' : ''}`}>
+                          {state.rosters[g].map((s) => (
+                            <option key={s.key} value={s.key}>
+                              [{g}] {getStudentDisplayName(s)} ({s.uniqueUserId || s.username})
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
                     <button
                       type="button"
-                      onClick={() => handleConfirmAlias(rawName, match.studentKey!)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer"
+                      disabled={!pickedKey}
+                      onClick={() => handleConfirmAlias(rawName, pickedKey)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <Check className="w-3 h-3" />
                       Confirm &amp; Save Alias
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDismissEntries(
+                          entries.map((e) => e.id),
+                          `"${rawName}"`
+                        )
+                      }
+                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
+                      title="Dismiss this entry from this folder"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
 
             {unmatchedGroups.map((group) => {
               const pickedKey =
-                manualAliasSelection[group.rawName] || group.suggestion.studentKey || '';
+                manualAliasSelection[group.rawName] !== undefined
+                  ? manualAliasSelection[group.rawName]
+                  : group.suggestion.studentKey || '';
               return (
                 <div
                   key={group.rawName}
                   className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900/60"
                 >
-                  <div>
+                  <div className="min-w-0">
                     <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
                       &ldquo;{group.rawName}&rdquo;
                     </span>
@@ -677,7 +827,7 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
                       {group.entries.length} file{group.entries.length === 1 ? '' : 's'} ({group.entries[0]?.filename})
                     </span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={pickedKey}
                       onChange={(e) =>
@@ -686,22 +836,195 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
                           [group.rawName]: e.target.value,
                         }))
                       }
-                      className="px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+                      className="px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 max-w-[260px]"
                     >
-                      <option value="">Assign to {selectedGrade} student...</option>
-                      {state.rosters[selectedGrade].map((s) => (
-                        <option key={s.key} value={s.key}>
-                          {getStudentDisplayName(s)} ({s.uniqueUserId || s.username})
-                        </option>
+                      <option value="">Assign to any student (G8 / G9 / G10)...</option>
+                      {orderedGrades.map((g) => (
+                        <optgroup key={g} label={`Grade ${g.slice(1)}${g === selectedGrade ? ' (Current)' : ''}`}>
+                          {state.rosters[g].map((s) => (
+                            <option key={s.key} value={s.key}>
+                              [{g}] {getStudentDisplayName(s)} ({s.uniqueUserId || s.username})
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                     <button
                       type="button"
                       disabled={!pickedKey}
                       onClick={() => handleConfirmAlias(group.rawName, pickedKey)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                     >
                       Save Alias
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDismissEntries(
+                          group.entries.map((e) => e.id),
+                          `"${group.rawName}"`
+                        )
+                      }
+                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
+                      title="Dismiss this entry from this folder"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Streamlined Cross-Grade / Wrong-Folder Submissions Panel */}
+      {otherGradeRows.length > 0 && (
+        <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/25 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-blue-900 dark:text-blue-300">
+              <ArrowRightLeft className="w-4 h-4 shrink-0" />
+              <span>
+                Other-Grade Submissions in This Folder ({otherGradeRows.length}) — Move to their real class task or dismiss
+              </span>
+            </div>
+
+            {/* Bulk Move Controls grouped by the students' real grade */}
+            <div className="flex flex-wrap items-center gap-2">
+              {GRADES.filter((g) => g !== selectedGrade).map((otherGrade) => {
+                const rowsForGrade = otherGradeRows.filter((r) => r.student.grade === otherGrade);
+                if (rowsForGrade.length < 2) return null;
+                const destTasks = taskFoldersByGrade[otherGrade];
+                const chosenBulkTarget =
+                  bulkMoveTargetByGrade[otherGrade] || destTasks[0] || '';
+                const allEntryIds = rowsForGrade.flatMap((r) => r.files.map((f) => f.id));
+                return (
+                  <div key={otherGrade} className="flex items-center gap-1.5">
+                    <select
+                      value={chosenBulkTarget}
+                      onChange={(e) =>
+                        setBulkMoveTargetByGrade((prev) => ({
+                          ...prev,
+                          [otherGrade]: e.target.value,
+                        }))
+                      }
+                      className="px-2 py-1 text-xs rounded-md border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 max-w-[210px]"
+                    >
+                      {destTasks.length === 0 ? (
+                        <option value="">No {otherGrade} tasks yet</option>
+                      ) : (
+                        destTasks.map((tf) => (
+                          <option key={tf} value={tf}>
+                            {tf}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!chosenBulkTarget}
+                      onClick={() =>
+                        handleMoveEntriesToTask(
+                          allEntryIds,
+                          chosenBulkTarget,
+                          `all ${rowsForGrade.length} ${otherGrade} students`
+                        )
+                      }
+                      className="px-2.5 py-1 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    >
+                      Move all {rowsForGrade.length} {otherGrade}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {otherGradeRows.map((row) => {
+              const destTasks = taskFoldersByGrade[row.student.grade];
+              const targetTask =
+                moveTargetByStudent[row.student.key] || destTasks[0] || '';
+              return (
+                <div
+                  key={row.student.key}
+                  className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 px-3 py-2 rounded-lg border border-blue-200/80 dark:border-blue-900/60"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {row.student.fullName}
+                      </span>
+                      <span className="font-mono text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                        Real class: {row.student.grade}
+                      </span>
+                      <span className="text-slate-300 dark:text-slate-700">·</span>
+                      {renderMatchLabel(row.matchInfo)}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      {row.files.map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() =>
+                            handleOpenPreview(f, `${row.student.fullName} (${row.student.grade})`)
+                          }
+                          className="inline-flex items-center gap-1 font-mono text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3 shrink-0" />
+                          {f.filename}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      value={targetTask}
+                      onChange={(e) =>
+                        setMoveTargetByStudent((prev) => ({
+                          ...prev,
+                          [row.student.key]: e.target.value,
+                        }))
+                      }
+                      className="px-2 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 max-w-[220px]"
+                    >
+                      {destTasks.length === 0 ? (
+                        <option value="">No {row.student.grade} tasks found</option>
+                      ) : (
+                        destTasks.map((tf) => (
+                          <option key={tf} value={tf}>
+                            Move to: {tf}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!targetTask}
+                      onClick={() =>
+                        handleMoveEntriesToTask(
+                          row.files.map((f) => f.id),
+                          targetTask,
+                          row.student.fullName
+                        )
+                      }
+                      className="px-2.5 py-1 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    >
+                      Move to {row.student.grade}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDismissEntries(
+                          row.files.map((f) => f.id),
+                          row.student.fullName
+                        )
+                      }
+                      className="px-2 py-1 text-xs font-medium rounded-md text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                      title="Dismiss accidental wrong-folder upload"
+                    >
+                      Dismiss
                     </button>
                   </div>
                 </div>

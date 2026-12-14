@@ -13,8 +13,9 @@ export function normalizeText(value: string): string {
   return value
     .trim()
     .toLowerCase()
-    .replace(/[_\-]+/g, ' ')
-    .replace(/\s+/g, ' ');
+    .replace(/[_\-()[\].,/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -26,18 +27,33 @@ export function normalizeAliasKey(raw: string): string {
 
 /**
  * Parse Grade (G8 / G9 / G10) from strings like:
- * "Grade 8 - CSS Work", "Grade 10- Unit 5 Tasks", "G9", "10", "Grade 9"
+ * "Grade 8 - CSS Work", "Grade 10- Unit 5 Tasks", "G9", "NoahG9", "10", "Grade 9"
  */
 export function detectGradeFromString(input: string): Grade | null {
   if (!input) return null;
   const s = input.trim();
-  if (/\b(grade\s*10|g\s*10|^10$)\b/i.test(s) || /grade\s*10/i.test(s) || /\(g?10\)/i.test(s)) {
+  if (
+    /\b(grade\s*10|g\s*10|^10$)\b/i.test(s) ||
+    /grade\s*10/i.test(s) ||
+    /\(g?10\)/i.test(s) ||
+    /[a-z_]g10(?:\b|$|_)/i.test(s)
+  ) {
     return 'G10';
   }
-  if (/\b(grade\s*9|g\s*9|^9$|^09$)\b/i.test(s) || /grade\s*9/i.test(s) || /\(g?9\)/i.test(s)) {
+  if (
+    /\b(grade\s*9|g\s*9|^9$|^09$)\b/i.test(s) ||
+    /grade\s*9/i.test(s) ||
+    /\(g?9\)/i.test(s) ||
+    /[a-z_]g9(?:\b|$|_)/i.test(s)
+  ) {
     return 'G9';
   }
-  if (/\b(grade\s*8|g\s*8|^8$|^08$)\b/i.test(s) || /grade\s*8/i.test(s) || /\(g?8\)/i.test(s)) {
+  if (
+    /\b(grade\s*8|g\s*8|^8$|^08$)\b/i.test(s) ||
+    /grade\s*8/i.test(s) ||
+    /\(g?8\)/i.test(s) ||
+    /[a-z_]g8(?:\b|$|_)/i.test(s)
+  ) {
     return 'G8';
   }
   return null;
@@ -64,13 +80,14 @@ export function parseStructuredLabTag(raw: string): {
 }
 
 /**
- * Remove trailing/embedded grade indicators like "G10", "Grade 9", "10" from free-text names.
+ * Remove trailing/embedded grade indicators like "G10", "NoahG9", "Grade 9", "10" from free-text names.
  */
 function stripGradeTokens(raw: string): string {
   return normalizeText(
     raw
       .replace(/\(g?\s*(8|9|10)\)/gi, ' ')
       .replace(/\bgrade\s*(8|9|10)\b/gi, ' ')
+      .replace(/([a-z])g(8|9|10)(?=\b|_|$)/gi, '$1 ')
       .replace(/\bg(8|9|10)\b/gi, ' ')
       .replace(/\b(8|9|10)\b$/gi, ' ')
   );
@@ -119,11 +136,13 @@ function getStudentNameVariants(student: SchoologyStudent): string[] {
   add(student.fullName);
   add(`${student.firstName} ${student.lastName}`);
   add(`${student.lastName} ${student.firstName}`);
+  add(`${student.firstName}${student.lastName}`);
   add(student.firstName);
   add(student.calledName);
   if (student.calledName && student.lastName) {
     add(`${student.calledName} ${student.lastName}`);
     add(`${student.lastName} ${student.calledName}`);
+    add(`${student.calledName}${student.lastName}`);
   }
   add(student.masterFullName);
   add(student.username);
@@ -240,13 +259,80 @@ export function crossMapMasterList(
   return { rosters: updatedRosters, matchedCount };
 }
 
+function scorePool(
+  cleanedRaw: string,
+  rawTokens: string[],
+  pool: SchoologyStudent[]
+): { student: SchoologyStudent | null; score: number; isExact: boolean } {
+  let bestStudent: SchoologyStudent | null = null;
+  let bestScore = 0;
+  let isExact = false;
+
+  for (const student of pool) {
+    const variants = getStudentNameVariants(student);
+    if (variants.includes(cleanedRaw)) {
+      return { student, score: 0.98, isExact: true };
+    }
+
+    const studentTokens = new Set(
+      variants.flatMap((v) => v.split(' ')).filter((t) => t.length >= 2)
+    );
+
+    let studentBest = 0;
+
+    if (rawTokens.length > 0) {
+      let matchedTokens = 0;
+      for (const rt of rawTokens) {
+        if (studentTokens.has(rt)) {
+          matchedTokens += 1;
+        } else {
+          for (const st of studentTokens) {
+            if (similarity(rt, st) >= 0.84) {
+              matchedTokens += 0.85;
+              break;
+            }
+          }
+        }
+      }
+      const tokenRatio = matchedTokens / Math.max(rawTokens.length, 2);
+      if (matchedTokens >= 2) {
+        studentBest = Math.max(studentBest, 0.91);
+      } else if (matchedTokens >= 1) {
+        const firstOrCalledHit = rawTokens.some(
+          (rt) =>
+            rt === normalizeText(student.firstName) ||
+            (student.calledName && rt === normalizeText(student.calledName))
+        );
+        studentBest = Math.max(
+          studentBest,
+          firstOrCalledHit ? 0.78 : 0.62 * tokenRatio + 0.2
+        );
+      }
+    }
+
+    for (const v of variants) {
+      const sim = similarity(cleanedRaw, v);
+      if (sim > studentBest) {
+        studentBest = sim;
+      }
+    }
+
+    if (studentBest > bestScore) {
+      bestScore = studentBest;
+      bestStudent = student;
+    }
+  }
+
+  return { student: bestStudent, score: bestScore, isExact };
+}
+
 /**
  * Multi-tier Auto-Mapping Engine for matching a raw upload student string to a roster student.
  * Priority:
  *  1. Structured Lab Website Tag: "Student_ID - CalledName (Grade)" -> 100% instant match
  *  2. Future-Proof Raw ID Match: contains Unique User ID or New ID -> 100% instant match
  *  3. Confirmed Alias Memory: saved in localStorage / OneDrive -> 100% confirmed match
- *  4. Exact Name / Username Match -> 98% match
+ *  4. Exact Name / Username Match (respecting inline grade or cross-grade lookup) -> 98% match
  *  5. Fuzzy Token + Swapped Name + Levenshtein Match -> suggested match with confidence
  */
 export function matchRawStudentName(
@@ -258,13 +344,12 @@ export function matchRawStudentName(
   const trimmed = rawName.trim();
   const aliasKey = normalizeAliasKey(trimmed);
 
-  // Narrow pool when grade is known, but keep full list for ID/alias fallback
+  // Narrow pool when grade is known, but keep full list for ID/alias/cross-grade fallback
   const gradePool = preferredGrade
     ? allStudents.filter((s) => s.grade === preferredGrade)
     : allStudents;
   const searchPool = gradePool.length > 0 ? gradePool : allStudents;
 
-  // Helper to find student by ID across all students (preferring gradePool)
   const findById = (idCandidate: string): SchoologyStudent | undefined => {
     const target = idCandidate.trim().toLowerCase();
     if (!target) return undefined;
@@ -298,7 +383,6 @@ export function matchRawStudentName(
         needsConfirmation: false,
       };
     }
-    // Even if ID was blank in Schoology, check CalledName in that grade
     const tagGradePool = structured.grade
       ? allStudents.filter((s) => s.grade === structured.grade)
       : searchPool;
@@ -370,95 +454,43 @@ export function matchRawStudentName(
     }
   }
 
-  // Tier 4 & 5: Exact Name & Fuzzy Matching
+  // Tier 4 & 5: Exact Name & Fuzzy Matching (with smart cross-grade check!)
   const cleanedRaw = stripGradeTokens(trimmed);
   const rawTokens = cleanedRaw.split(' ').filter((t) => t.length >= 2);
   const inlineGrade = detectGradeFromString(trimmed);
-  const effectivePool =
+
+  // If the student explicitly wrote "G9" / "G10" / "G8" in their name, search that grade first
+  const primaryPool =
     inlineGrade && allStudents.some((s) => s.grade === inlineGrade)
       ? allStudents.filter((s) => s.grade === inlineGrade)
       : searchPool;
 
-  let bestStudent: SchoologyStudent | null = null;
-  let bestScore = 0;
-  let isExact = false;
+  let best = scorePool(cleanedRaw, rawTokens, primaryPool);
 
-  for (const student of effectivePool) {
-    const variants = getStudentNameVariants(student);
-    // Exact match against any normalized variant (e.g. "Stephanie Petrariu", "Jung Diane", "dianej")
-    if (variants.includes(cleanedRaw)) {
-      bestStudent = student;
-      bestScore = 0.98;
-      isExact = true;
-      break;
-    }
-
-    // Token-based and fuzzy similarity
-    const studentTokens = new Set(
-      variants.flatMap((v) => v.split(' ')).filter((t) => t.length >= 2)
-    );
-
-    let studentBest = 0;
-
-    // Overlap score for multi-word raw names (e.g. "Zhiyuan Gemma" matching "Gemma Lee")
-    if (rawTokens.length > 0) {
-      let matchedTokens = 0;
-      for (const rt of rawTokens) {
-        if (studentTokens.has(rt)) {
-          matchedTokens += 1;
-        } else {
-          // Partial / fuzzy token hit
-          for (const st of studentTokens) {
-            if (similarity(rt, st) >= 0.82) {
-              matchedTokens += 0.85;
-              break;
-            }
-          }
-        }
-      }
-      const tokenRatio = matchedTokens / Math.max(rawTokens.length, 2);
-      if (matchedTokens >= 2) {
-        studentBest = Math.max(studentBest, 0.91);
-      } else if (matchedTokens >= 1) {
-        // Check if matched token is a distinctive first/called name
-        const firstOrCalledHit = rawTokens.some(
-          (rt) =>
-            rt === normalizeText(student.firstName) ||
-            (student.calledName && rt === normalizeText(student.calledName))
-        );
-        studentBest = Math.max(studentBest, firstOrCalledHit ? 0.76 : 0.62 * tokenRatio + 0.2);
-      }
-    }
-
-    // Whole-string Levenshtein against each variant
-    for (const v of variants) {
-      const sim = similarity(cleanedRaw, v);
-      if (sim > studentBest) {
-        studentBest = sim;
-      }
-    }
-
-    if (studentBest > bestScore) {
-      bestScore = studentBest;
-      bestStudent = student;
+  // If primary pool didn't produce a strong match (>= 0.90), also check ALL grades
+  // so e.g. a Grade 9 student ("Marcus Park") who uploaded into a Grade 8 folder isn't wrongly matched to "Mary Park" in G8!
+  if (!best.isExact && best.score < 0.9 && primaryPool.length < allStudents.length) {
+    const globalBest = scorePool(cleanedRaw, rawTokens, allStudents);
+    if (globalBest.isExact || globalBest.score > best.score + 0.06) {
+      best = globalBest;
     }
   }
 
-  if (bestStudent && isExact) {
+  if (best.student && best.isExact) {
     return {
-      studentKey: bestStudent.key,
-      student: bestStudent,
+      studentKey: best.student.key,
+      student: best.student,
       confidence: 98,
       method: 'exact_name',
       needsConfirmation: false,
     };
   }
 
-  if (bestStudent && bestScore >= 0.64) {
-    const conf = Math.min(95, Math.round(bestScore * 100));
+  if (best.student && best.score >= 0.64) {
+    const conf = Math.min(95, Math.round(best.score * 100));
     return {
-      studentKey: bestStudent.key,
-      student: bestStudent,
+      studentKey: best.student.key,
+      student: best.student,
       confidence: conf,
       method: 'fuzzy',
       needsConfirmation: conf < 92,

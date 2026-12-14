@@ -159,6 +159,10 @@ export interface GraderState {
   marksLogFilename: string | null;
   /** Tracking which Grade+Task pairs have been exported to Schoology */
   schoologyExports: Record<string, SchoologyExportRecord>;
+  /** Optional reassignments for misfiled submissions: uploadEntry.id -> target taskFolder */
+  entryTaskOverrides?: Record<string, string>;
+  /** Optional dismissed upload entry IDs (e.g. accidental wrong-folder duplicates) */
+  dismissedUploadIds?: Record<string, boolean>;
   lastUpdatedAt: string;
 }
 
