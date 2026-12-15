@@ -26,8 +26,10 @@ interface ExportSyncViewProps {
   state: GraderState;
   connectedFolderName: string | null;
   lastOneDriveSync: string | null;
+  hasPreSyncBackup: boolean;
   onConnectOneDrive: () => void;
   onSaveToOneDrive: () => void;
+  onRestorePreSyncBackup: () => void;
   onUpdateState: (updater: (prev: GraderState) => GraderState) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning') => void;
 }
@@ -48,8 +50,10 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
   state,
   connectedFolderName,
   lastOneDriveSync,
+  hasPreSyncBackup,
   onConnectOneDrive,
   onSaveToOneDrive,
+  onRestorePreSyncBackup,
   onUpdateState,
   onNotify,
 }) => {
@@ -327,20 +331,23 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
               </p>
             </div>
             <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-              {GRADES.map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  onClick={() => setSelectedGrade(g)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    selectedGrade === g
-                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  {g}
-                </button>
-              ))}
+              {GRADES.map((g) => {
+                const count = allExportableTasks.filter((t) => t.grade === g).length;
+                return (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setSelectedGrade(g)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                      selectedGrade === g
+                        ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {g} ({count})
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -591,6 +598,17 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
           >
             Import grader_state.json
           </button>
+
+          {hasPreSyncBackup && (
+            <button
+              type="button"
+              onClick={onRestorePreSyncBackup}
+              className="px-3 py-2 text-xs font-medium rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer whitespace-nowrap"
+              title="Merge back the automatic local snapshot saved right before your last OneDrive connect"
+            >
+              Restore Pre-Sync Backup
+            </button>
+          )}
         </div>
       </section>
 

@@ -25,13 +25,15 @@ import {
   refreshOneDriveSubmissions,
   saveStateToOneDriveFolder,
 } from './utils/fileSystem';
+import { hasMeaningfulState, mergeGraderStates } from './utils/stateMerge';
 
 const REAL_STORAGE_KEY = 'wzfs_ict_grader_real_state_v1';
+const PRE_SYNC_BACKUP_KEY = 'wzfs_ict_grader_pre_sync_backup_v1';
 const THEME_STORAGE_KEY = 'wzfs_ict_grader_theme_v1';
 
-function loadSavedRealState(): GraderState | null {
+function loadSavedStateFromKey(key: string): GraderState | null {
   try {
-    const raw = localStorage.getItem(REAL_STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && parsed.rosters) {
@@ -41,6 +43,10 @@ function loadSavedRealState(): GraderState | null {
     // Ignore storage errors
   }
   return null;
+}
+
+function loadSavedRealState(): GraderState | null {
+  return loadSavedStateFromKey(REAL_STORAGE_KEY);
 }
 
 const TAB_CONFIG: {
@@ -105,6 +111,9 @@ export default function App() {
   const [hasReadWrite, setHasReadWrite] = useState<boolean>(false);
   const [lastOneDriveSync, setLastOneDriveSync] = useState<string | null>(null);
   const [fileIndex, setFileIndex] = useState<Map<string, File>>(() => new Map());
+  const [hasPreSyncBackup, setHasPreSyncBackup] = useState<boolean>(() =>
+    Boolean(loadSavedStateFromKey(PRE_SYNC_BACKUP_KEY))
+  );
 
   // Toast notifications
   const [toast, setToast] = useState<{
@@ -176,9 +185,35 @@ export default function App() {
     }
   };
 
+  const savePreSyncBackup = useCallback((snapshot: GraderState) => {
+    if (!hasMeaningfulState(snapshot)) return;
+    try {
+      localStorage.setItem(PRE_SYNC_BACKUP_KEY, JSON.stringify(snapshot));
+      setHasPreSyncBackup(true);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const handleRestorePreSyncBackup = useCallback(() => {
+    const backup = loadSavedStateFromKey(PRE_SYNC_BACKUP_KEY);
+    if (!backup) {
+      notify('No pre-sync backup snapshot found.', 'warning');
+      return;
+    }
+    setIsDemoMode(false);
+    setState((prev) => mergeGraderStates(backup, prev));
+    notify('Restored and merged your pre-sync safety snapshot.', 'success');
+  }, [notify]);
+
   const handleConnectOneDrive = async () => {
     try {
       const result = await connectOneDriveFolder();
+      const currentLocalReal = isDemoMode ? loadSavedRealState() : state;
+      if (currentLocalReal && hasMeaningfulState(currentLocalReal)) {
+        savePreSyncBackup(currentLocalReal);
+      }
+
       setDirHandle(result.rootHandle);
       setConnectedFolderName(result.folderName);
       setHasReadWrite(result.hasReadWrite);
@@ -186,23 +221,25 @@ export default function App() {
       setIsDemoMode(false);
 
       setState((prev) => {
-        const base = result.loadedState
-          ? { ...createEmptyState(), ...result.loadedState }
-          : isDemoMode
+        const localBase = isDemoMode
           ? loadSavedRealState() || createEmptyState()
           : prev;
 
+        const merged = result.loadedState
+          ? mergeGraderStates(localBase, result.loadedState)
+          : localBase;
+
         return {
-          ...base,
+          ...merged,
           uploadLogs:
-            result.uploadLogs.length > 0 ? result.uploadLogs : base.uploadLogs,
+            result.uploadLogs.length > 0 ? result.uploadLogs : merged.uploadLogs,
           lastUpdatedAt: new Date().toISOString(),
         };
       });
 
       const details: string[] = [];
       if (result.foundLogPath) details.push(`read ${result.uploadLogs.length} log entries`);
-      if (result.foundStatePath) details.push(`loaded ${result.foundStatePath}`);
+      if (result.foundStatePath) details.push('merged with OneDrive grader_state.json (local marks preserved)');
       if (result.fileIndex.size > 0) details.push(`indexed ${result.fileIndex.size} files`);
 
       notify(
@@ -253,6 +290,11 @@ export default function App() {
   const handleFallbackFilesSelected = async (files: FileList) => {
     try {
       const res = await readFallbackFileList(files);
+      const currentLocalReal = isDemoMode ? loadSavedRealState() : state;
+      if (currentLocalReal && hasMeaningfulState(currentLocalReal)) {
+        savePreSyncBackup(currentLocalReal);
+      }
+
       setConnectedFolderName(res.folderName);
       setFileIndex((prev) => {
         const merged = new Map(prev);
@@ -262,21 +304,23 @@ export default function App() {
       setIsDemoMode(false);
 
       setState((prev) => {
-        const base = res.loadedState
-          ? { ...createEmptyState(), ...res.loadedState }
-          : isDemoMode
+        const localBase = isDemoMode
           ? loadSavedRealState() || createEmptyState()
           : prev;
 
+        const merged = res.loadedState
+          ? mergeGraderStates(localBase, res.loadedState)
+          : localBase;
+
         return {
-          ...base,
-          uploadLogs: res.uploadLogs.length > 0 ? res.uploadLogs : base.uploadLogs,
+          ...merged,
+          uploadLogs: res.uploadLogs.length > 0 ? res.uploadLogs : merged.uploadLogs,
           lastUpdatedAt: new Date().toISOString(),
         };
       });
 
       notify(
-        `Loaded ${res.uploadLogs.length} upload log rows and ${res.fileIndex.size} previewable files from "${res.folderName}".`,
+        `Loaded ${res.uploadLogs.length} upload log rows and ${res.fileIndex.size} previewable files from "${res.folderName}" (existing marks preserved).`,
         'success'
       );
     } catch {
@@ -513,8 +557,10 @@ export default function App() {
               state={state}
               connectedFolderName={connectedFolderName}
               lastOneDriveSync={lastOneDriveSync}
+              hasPreSyncBackup={hasPreSyncBackup}
               onConnectOneDrive={handleConnectOneDrive}
               onSaveToOneDrive={handleSaveToOneDrive}
+              onRestorePreSyncBackup={handleRestorePreSyncBackup}
               onUpdateState={handleUpdateState}
               onNotify={notify}
             />
