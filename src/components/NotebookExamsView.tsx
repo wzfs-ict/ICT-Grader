@@ -1,5 +1,14 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { AlertTriangle, BookOpenCheck, Plus, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  BookOpenCheck,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  Plus,
+  Save,
+  Trash2,
+} from 'lucide-react';
 import {
   AssessmentCategory,
   Grade,
@@ -7,6 +16,7 @@ import {
   GraderState,
   NotebookAssessment,
 } from '../types/grader';
+import { buildSchoologyImportCsv, triggerTextDownload } from '../utils/parsers';
 import {
   ASSESSMENT_CATEGORIES,
   OUT_OF_PRESETS,
@@ -15,12 +25,24 @@ import {
 
 interface NotebookExamsViewProps {
   state: GraderState;
+  linkedMarksFilename: string | null;
+  connectedFolderName: string | null;
+  lastMarksFileSave: string | null;
+  isSavingMarksFile: boolean;
+  onLinkMarksFile: () => void;
+  onSaveMarksNow: () => void;
   onUpdateState: (updater: (prev: GraderState) => GraderState) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning') => void;
 }
 
 export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
   state,
+  linkedMarksFilename,
+  connectedFolderName,
+  lastMarksFileSave,
+  isSavingMarksFile,
+  onLinkMarksFile,
+  onSaveMarksNow,
   onUpdateState,
   onNotify,
 }) => {
@@ -183,6 +205,55 @@ export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
     };
   }, [activeAssessment, activeRoster]);
 
+  const handleQuickExportAssessmentCsv = () => {
+    if (!activeAssessment) return;
+    const scoresByStudent: Record<string, number | null> = {};
+    for (const s of activeRoster) {
+      const entry = activeAssessment.entries[s.key];
+      scoresByStudent[s.key] =
+        entry && entry.rawScore !== null && entry.rawScore !== undefined
+          ? scaleRawScoreTo100(entry.rawScore, activeAssessment.outOf)
+          : null;
+    }
+
+    const csv = buildSchoologyImportCsv(activeAssessment.grade, activeRoster, [
+      {
+        id: `nb::${activeAssessment.id}`,
+        assignmentName: activeAssessment.taskName,
+        scoresByStudent,
+      },
+    ]);
+
+    if (csv.exportedRowCount === 0) {
+      onNotify('Enter at least one student mark before exporting CSV.', 'warning');
+      return;
+    }
+
+    const safeTask = activeAssessment.taskName.replace(/[^\w\-]+/g, '_').slice(0, 32);
+    const filename = `Schoology_${activeAssessment.grade}_${safeTask}.csv`;
+    triggerTextDownload(csv.csvContent, filename);
+
+    onUpdateState((prev) => ({
+      ...prev,
+      schoologyExports: {
+        ...prev.schoologyExports,
+        [`${activeAssessment.grade}::${activeAssessment.taskName}`]: {
+          exportedAt: new Date().toISOString(),
+          filename,
+        },
+      },
+    }));
+
+    if (csv.manualEntries.length > 0) {
+      onNotify(
+        `Downloaded ${filename} (${csv.exportedRowCount} rows). ${csv.manualEntries.length} student(s) have blank Unique User ID — view them in Export & Sync.`,
+        'warning'
+      );
+    } else {
+      onNotify(`Downloaded ${filename} (${csv.exportedRowCount} rows ready for Schoology).`, 'success');
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Bar */}
@@ -196,14 +267,68 @@ export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowCreateForm((v) => !v)}
-          className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          New Assessment
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onLinkMarksFile}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            {linkedMarksFilename ? `Linked: ${linkedMarksFilename}` : 'Link .xlsx for Auto-Save'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onSaveMarksNow}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Save className="w-4 h-4" />
+            {isSavingMarksFile
+              ? 'Saving…'
+              : linkedMarksFilename || connectedFolderName
+              ? 'Save to File Now'
+              : 'Save to .xlsx Now'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowCreateForm((v) => !v)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            New Assessment
+          </button>
+        </div>
+      </div>
+
+      {/* Direct File Auto-Save Status Strip */}
+      <div className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          {linkedMarksFilename ? (
+            <span>
+              <strong className="text-slate-900 dark:text-slate-100">Live Excel Auto-Save On:</strong>{' '}
+              Every score writes straight to <code className="font-mono">{linkedMarksFilename}</code>
+              {lastMarksFileSave
+                ? ` · Last saved ${new Date(lastMarksFileSave).toLocaleTimeString()}`
+                : ''}
+            </span>
+          ) : connectedFolderName ? (
+            <span>
+              <strong className="text-slate-900 dark:text-slate-100">OneDrive Auto-Save On:</strong>{' '}
+              Saving to <code className="font-mono">{connectedFolderName}/GraderData</code>
+              {lastMarksFileSave
+                ? ` · Last saved ${new Date(lastMarksFileSave).toLocaleTimeString()}`
+                : ''}
+            </span>
+          ) : (
+            <span>
+              Marks auto-save in your browser immediately. Click{' '}
+              <strong className="text-slate-800 dark:text-slate-200">Link .xlsx for Auto-Save</strong>{' '}
+              to pick your <code className="font-mono">AY2026-27_Marks_Log.xlsx</code> once and write every mark directly to disk.
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Create Assessment Form */}
@@ -399,6 +524,15 @@ export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
                 />
               </div>
 
+              <button
+                type="button"
+                onClick={handleQuickExportAssessmentCsv}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer whitespace-nowrap"
+                title="Download Schoology Import CSV for this assessment right away"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Schoology CSV
+              </button>
               <button
                 type="button"
                 onClick={() => handleBulkRawFill(activeAssessment.outOf)}

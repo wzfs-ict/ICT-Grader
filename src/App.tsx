@@ -4,11 +4,13 @@ import {
   BookOpenCheck,
   Database,
   Download,
+  FileSpreadsheet,
   FolderCheck,
   FolderOpen,
   History,
   Inbox,
   Moon,
+  Save,
   Sun,
   Users,
 } from 'lucide-react';
@@ -21,10 +23,18 @@ import { createDemoState, createEmptyState } from './data/demoData';
 import { ActiveTab, GraderState } from './types/grader';
 import {
   connectOneDriveFolder,
+  pickMarksLogExcelFile,
   readFallbackFileList,
   refreshOneDriveSubmissions,
   saveStateToOneDriveFolder,
+  writeMarksLogExcelToHandle,
+  writeMarksLogExcelToOneDriveFolder,
 } from './utils/fileSystem';
+import {
+  collectAllLiveMarksLogRows,
+  downloadMarksLogExcel,
+  mergeMarksLogRows,
+} from './utils/parsers';
 import { hasMeaningfulState, mergeGraderStates } from './utils/stateMerge';
 
 const REAL_STORAGE_KEY = 'wzfs_ict_grader_real_state_v1';
@@ -115,6 +125,13 @@ export default function App() {
     Boolean(loadSavedStateFromKey(PRE_SYNC_BACKUP_KEY))
   );
 
+  // Direct linked AY2026-27_Marks_Log.xlsx handle for immediate auto-save to Excel on disk
+  const [marksFileHandle, setMarksFileHandle] = useState<FileSystemFileHandle | null>(null);
+  const [linkedMarksFilename, setLinkedMarksFilename] = useState<string | null>(null);
+  const [lastMarksFileSave, setLastMarksFileSave] = useState<string | null>(null);
+  const [isSavingMarksFile, setIsSavingMarksFile] = useState<boolean>(false);
+  const lockWarnedRef = useRef<boolean>(false);
+
   // Toast notifications
   const [toast, setToast] = useState<{
     message: string;
@@ -141,7 +158,7 @@ export default function App() {
     }
   }, [state, isDemoMode]);
 
-  // Debounced auto-save to OneDrive GraderData/grader_state.json when connected with readwrite
+  // Debounced auto-save to OneDrive GraderData/grader_state.json + Excel when connected with readwrite
   const syncTimerRef = useRef<number | null>(null);
   useEffect(() => {
     if (!dirHandle || !hasReadWrite || isDemoMode) return;
@@ -150,14 +167,58 @@ export default function App() {
       try {
         const ts = await saveStateToOneDriveFolder(dirHandle, state);
         setLastOneDriveSync(ts);
+        // If no separate Excel file is linked, also keep an up-to-date Marks Log .xlsx in OneDrive
+        if (!marksFileHandle) {
+          const liveRows = collectAllLiveMarksLogRows(state);
+          const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, {
+            updateExisting: true,
+          });
+          if (merged.length > 0) {
+            const filename = state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx';
+            const res = await writeMarksLogExcelToOneDriveFolder(dirHandle, filename, merged);
+            setLastMarksFileSave(res.savedAt);
+          }
+        }
       } catch {
         // Silent retry on next mutation or manual save
       }
-    }, 650);
+    }, 350);
     return () => {
       if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
     };
-  }, [state, dirHandle, hasReadWrite, isDemoMode]);
+  }, [state, dirHandle, hasReadWrite, isDemoMode, marksFileHandle]);
+
+  // Debounced auto-save directly to linked AY2026-27_Marks_Log.xlsx on disk
+  const marksFileTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!marksFileHandle || isDemoMode) return;
+    if (marksFileTimerRef.current) window.clearTimeout(marksFileTimerRef.current);
+    marksFileTimerRef.current = window.setTimeout(async () => {
+      try {
+        setIsSavingMarksFile(true);
+        const liveRows = collectAllLiveMarksLogRows(state);
+        const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, {
+          updateExisting: true,
+        });
+        const ts = await writeMarksLogExcelToHandle(marksFileHandle, merged);
+        setLastMarksFileSave(ts);
+        lockWarnedRef.current = false;
+      } catch {
+        if (!lockWarnedRef.current) {
+          lockWarnedRef.current = true;
+          notify(
+            `Could not auto-save ${linkedMarksFilename || 'Marks Log .xlsx'} — close it in Excel first, then click Save .xlsx. (Marks remain safe in browser.)`,
+            'warning'
+          );
+        }
+      } finally {
+        setIsSavingMarksFile(false);
+      }
+    }, 500);
+    return () => {
+      if (marksFileTimerRef.current) window.clearTimeout(marksFileTimerRef.current);
+    };
+  }, [state, marksFileHandle, isDemoMode, linkedMarksFilename, notify]);
 
   const handleUpdateState = useCallback((updater: (prev: GraderState) => GraderState) => {
     setState((prev) => ({
@@ -281,10 +342,169 @@ export default function App() {
     try {
       const ts = await saveStateToOneDriveFolder(dirHandle, state);
       setLastOneDriveSync(ts);
-      notify('Saved GraderData/grader_state.json to OneDrive folder.', 'success');
+      const liveRows = collectAllLiveMarksLogRows(state);
+      const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, { updateExisting: true });
+      if (merged.length > 0) {
+        const filename = state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx';
+        const res = await writeMarksLogExcelToOneDriveFolder(dirHandle, filename, merged);
+        setLastMarksFileSave(res.savedAt);
+        notify(`Saved GraderData/grader_state.json and ${res.path} to OneDrive.`, 'success');
+      } else {
+        notify('Saved GraderData/grader_state.json to OneDrive folder.', 'success');
+      }
     } catch {
-      notify('Could not write GraderData/grader_state.json. Re-connect the folder.', 'warning');
+      notify('Could not write to OneDrive folder (check if the Excel file is open in Excel).', 'warning');
     }
+  };
+
+  /**
+   * Link an existing AY2026-27_Marks_Log.xlsx file on disk so every mark change auto-saves straight into it.
+   */
+  const handleLinkMarksFile = async () => {
+    try {
+      const picked = await pickMarksLogExcelFile();
+      setMarksFileHandle(picked.handle);
+      setLinkedMarksFilename(picked.filename);
+      setIsDemoMode(false);
+      lockWarnedRef.current = false;
+
+      // Merge existing rows from file + any rows already in memory + all live Lab & Notebook marks
+      const baseCombined = mergeMarksLogRows(picked.existingRows, state.marksLogRows, {
+        updateExisting: false,
+      }).merged;
+      const liveRows = collectAllLiveMarksLogRows(state);
+      const result = mergeMarksLogRows(baseCombined, liveRows, { updateExisting: true });
+
+      setIsSavingMarksFile(true);
+      const ts = await writeMarksLogExcelToHandle(picked.handle, result.merged);
+      setLastMarksFileSave(ts);
+      setIsSavingMarksFile(false);
+
+      handleUpdateState((prev) => ({
+        ...prev,
+        marksLogRows: result.merged,
+        marksLogFilename: picked.filename,
+      }));
+
+      notify(
+        `Linked & saved "${picked.filename}" (${result.merged.length} rows). Every mark now auto-saves straight to this file.`,
+        'success'
+      );
+    } catch (err: unknown) {
+      setIsSavingMarksFile(false);
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof Error && err.message === 'DIRECT_FILE_UNSUPPORTED') {
+        notify(
+          'Direct file linking requires Chrome or Edge outside a sandboxed frame. Use "Save to .xlsx" to download immediately.',
+          'warning'
+        );
+        return;
+      }
+      if (err instanceof DOMException && err.name === 'SecurityError') {
+        notify(
+          'Open the app in a regular Chrome/Edge tab to link an Excel file for live auto-save, or click "Save to .xlsx" to download immediately.',
+          'warning'
+        );
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not link Excel file. Close it in Excel first and try again.';
+      notify(msg, 'warning');
+    }
+  };
+
+  /**
+   * Immediate one-click save: writes directly to linked .xlsx and/or OneDrive folder immediately;
+   * if neither is linked yet, downloads the updated AY2026-27_Marks_Log.xlsx immediately.
+   */
+  const handleSaveMarksNow = async () => {
+    const liveRows = collectAllLiveMarksLogRows(state);
+    const result = mergeMarksLogRows(state.marksLogRows, liveRows, { updateExisting: true });
+    const filename = linkedMarksFilename || state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx';
+
+    // Always commit merged rows to local workspace state & localStorage immediately
+    const nextState: GraderState = {
+      ...state,
+      marksLogRows: result.merged,
+      marksLogFilename: filename,
+      lastUpdatedAt: new Date().toISOString(),
+    };
+    setState(nextState);
+    if (!isDemoMode) {
+      try {
+        localStorage.setItem(REAL_STORAGE_KEY, JSON.stringify(nextState));
+      } catch {
+        // Ignore quota errors
+      }
+    }
+
+    const savedTargets: string[] = [];
+
+    if (marksFileHandle) {
+      try {
+        setIsSavingMarksFile(true);
+        const ts = await writeMarksLogExcelToHandle(marksFileHandle, result.merged);
+        setLastMarksFileSave(ts);
+        lockWarnedRef.current = false;
+        savedTargets.push(filename);
+      } catch {
+        setIsSavingMarksFile(false);
+        notify(
+          `Could not write directly to ${filename} — close it in Excel first, then click Save again.`,
+          'warning'
+        );
+        return;
+      } finally {
+        setIsSavingMarksFile(false);
+      }
+    }
+
+    if (dirHandle && hasReadWrite) {
+      try {
+        const ts = await saveStateToOneDriveFolder(dirHandle, nextState);
+        setLastOneDriveSync(ts);
+        if (!marksFileHandle && result.merged.length > 0) {
+          const excelRes = await writeMarksLogExcelToOneDriveFolder(
+            dirHandle,
+            filename,
+            result.merged
+          );
+          setLastMarksFileSave(excelRes.savedAt);
+          savedTargets.push(`OneDrive/${excelRes.path}`);
+        } else {
+          savedTargets.push('OneDrive state');
+        }
+      } catch {
+        notify('Saved locally, but OneDrive write failed. Re-connect OneDrive if needed.', 'warning');
+        return;
+      }
+    }
+
+    if (savedTargets.length > 0) {
+      const changeSummary = [
+        result.appendedCount > 0 ? `+${result.appendedCount} new` : null,
+        result.updatedCount > 0 ? `${result.updatedCount} updated` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      notify(
+        `Saved immediately to ${savedTargets.join(' & ')} (${result.merged.length} rows${
+          changeSummary ? `, ${changeSummary}` : ''
+        }).`,
+        'success'
+      );
+      return;
+    }
+
+    // Fallback when neither a linked .xlsx nor OneDrive is connected: download .xlsx immediately
+    downloadMarksLogExcel(result.merged, filename);
+    setLastMarksFileSave(new Date().toISOString());
+    notify(
+      `Saved & downloaded ${filename} (${result.merged.length} rows). Tip: click "Link .xlsx" in the top bar to auto-save directly to one file without downloads.`,
+      'success'
+    );
   };
 
   const handleFallbackFilesSelected = async (files: FileList) => {
@@ -412,17 +632,25 @@ export default function App() {
               {state.marksLogRows.length} rows
             </span>
           </div>
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+            {linkedMarksFilename && (
+              <div className="text-emerald-700 dark:text-emerald-400 font-medium truncate" title={linkedMarksFilename}>
+                Auto-Save: {linkedMarksFilename}
+                {lastMarksFileSave
+                  ? ` (${new Date(lastMarksFileSave).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                  : ''}
+              </div>
+            )}
             {connectedFolderName ? (
-              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+              <div className="text-emerald-700 dark:text-emerald-400 font-medium truncate">
                 OneDrive: {connectedFolderName}
-              </span>
+              </div>
             ) : isDemoMode ? (
-              <span className="text-blue-700 dark:text-blue-400 font-medium">
+              <div className="text-blue-700 dark:text-blue-400 font-medium">
                 Demo Data Active
-              </span>
+              </div>
             ) : (
-              <span>Local Storage Active</span>
+              <div>Browser Auto-Save Active</div>
             )}
           </div>
         </div>
@@ -459,6 +687,33 @@ export default function App() {
             >
               <Database className="w-3.5 h-3.5" />
               {isDemoMode ? 'Demo Data: On' : 'Load Demo Data'}
+            </button>
+
+            <button
+              type="button"
+              onClick={linkedMarksFilename ? handleSaveMarksNow : handleLinkMarksFile}
+              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                linkedMarksFilename
+                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+              title={
+                linkedMarksFilename
+                  ? `Linked to ${linkedMarksFilename} (auto-saves on every change). Click to save immediately.`
+                  : 'Link your AY2026-27_Marks_Log.xlsx file once so every mark auto-saves directly to disk'
+              }
+            >
+              {linkedMarksFilename ? (
+                <>
+                  <Save className="w-3.5 h-3.5" />
+                  {isSavingMarksFile ? 'Saving…' : 'Save .xlsx'}
+                </>
+              ) : (
+                <>
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Link Marks .xlsx
+                </>
+              )}
             </button>
 
             <button
@@ -531,6 +786,12 @@ export default function App() {
           {activeTab === 'notebook' && (
             <NotebookExamsView
               state={state}
+              linkedMarksFilename={linkedMarksFilename}
+              connectedFolderName={connectedFolderName}
+              lastMarksFileSave={lastMarksFileSave}
+              isSavingMarksFile={isSavingMarksFile}
+              onLinkMarksFile={handleLinkMarksFile}
+              onSaveMarksNow={handleSaveMarksNow}
               onUpdateState={handleUpdateState}
               onNotify={notify}
             />
@@ -557,9 +818,13 @@ export default function App() {
               state={state}
               connectedFolderName={connectedFolderName}
               lastOneDriveSync={lastOneDriveSync}
+              linkedMarksFilename={linkedMarksFilename}
+              lastMarksFileSave={lastMarksFileSave}
               hasPreSyncBackup={hasPreSyncBackup}
               onConnectOneDrive={handleConnectOneDrive}
               onSaveToOneDrive={handleSaveToOneDrive}
+              onLinkMarksFile={handleLinkMarksFile}
+              onSaveMarksNow={handleSaveMarksNow}
               onRestorePreSyncBackup={handleRestorePreSyncBackup}
               onUpdateState={handleUpdateState}
               onNotify={notify}

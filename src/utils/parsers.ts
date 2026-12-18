@@ -2,12 +2,14 @@ import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import {
   Grade,
+  GraderState,
   MarksLogRow,
   MasterStudent,
   SchoologyStudent,
   UploadLogEntry,
 } from '../types/grader';
 import { detectGradeFromString, normalizeText } from './matching';
+import { sumRubric } from './rubric';
 
 /**
  * Parse headerless 6-column uploads_log.csv:
@@ -266,41 +268,118 @@ export async function parseMarksLogExcel(file: File): Promise<MarksLogRow[]> {
 }
 
 /**
+ * Collect all newly graded MarksLogRows from Lab Submissions and Notebook & Exams.
+ */
+export function collectAllLiveMarksLogRows(
+  state: Pick<GraderState, 'rosters' | 'labGrades' | 'taskMeta' | 'notebookAssessments'>
+): MarksLogRow[] {
+  const rows: MarksLogRow[] = [];
+
+  for (const [taskFolder, gradeMap] of Object.entries(state.labGrades)) {
+    const meta = state.taskMeta[taskFolder];
+    const grade: Grade = meta?.grade || detectGradeFromString(taskFolder) || 'G10';
+    const roster = state.rosters[grade] || [];
+    const assignmentName = meta?.displayName || taskFolder;
+    const category = meta?.category || 'Core Values';
+    const date = meta?.date || new Date().toISOString().slice(0, 10);
+
+    for (const s of roster) {
+      const g = gradeMap[s.key];
+      if (g && g.score100 !== null && g.score100 !== undefined) {
+        const rubricSum = g.rubric ? sumRubric(g.rubric) : 0;
+        const isRubric = rubricSum > 0;
+        rows.push({
+          Grade: grade,
+          Student: s.fullName,
+          Category: category,
+          Task: assignmentName,
+          Date: date,
+          Score: isRubric ? rubricSum : g.score100,
+          Out_of: isRubric ? 16 : 100,
+          Notes: g.notes || '',
+        });
+      }
+    }
+  }
+
+  for (const assessment of state.notebookAssessments) {
+    const roster = state.rosters[assessment.grade] || [];
+    for (const s of roster) {
+      const entry = assessment.entries[s.key];
+      if (entry && entry.rawScore !== null && entry.rawScore !== undefined) {
+        rows.push({
+          Grade: assessment.grade,
+          Student: s.fullName,
+          Category: assessment.category,
+          Task: assessment.taskName,
+          Date: assessment.date,
+          Score: entry.rawScore,
+          Out_of: assessment.outOf,
+          Notes: entry.notes || '',
+        });
+      }
+    }
+  }
+
+  return rows;
+}
+
+/**
  * Deduplicate & merge existing AY2026-27_Marks_Log.xlsx rows with newly graded rows.
- * Preserves ALL existing rows intact; prevents duplicates on Grade + Student + Task.
+ * Preserves ALL historical rows intact; prevents duplicates on Grade + Student + Task.
+ * When updateExisting is true, edits to an existing Grade + Student + Task row update that row in place.
  */
 export function mergeMarksLogRows(
   existingRows: MarksLogRow[],
-  newRows: MarksLogRow[]
+  newRows: MarksLogRow[],
+  options?: { updateExisting?: boolean }
 ): {
   merged: MarksLogRow[];
   preservedCount: number;
   appendedCount: number;
+  updatedCount: number;
   skippedDuplicates: number;
 } {
+  const updateExisting = options?.updateExisting ?? true;
   const makeKey = (row: MarksLogRow) =>
     `${(detectGradeFromString(row.Grade) || row.Grade).trim().toLowerCase()}::${normalizeText(
       row.Student
     )}::${normalizeText(row.Task)}`;
 
-  const seenKeys = new Set<string>();
+  const keyToIndex = new Map<string, number>();
   const merged: MarksLogRow[] = [];
 
   for (const row of existingRows) {
+    const k = makeKey(row);
+    keyToIndex.set(k, merged.length);
     merged.push({ ...row });
-    seenKeys.add(makeKey(row));
   }
 
   let appendedCount = 0;
+  let updatedCount = 0;
   let skippedDuplicates = 0;
 
   for (const row of newRows) {
     const k = makeKey(row);
-    if (seenKeys.has(k)) {
-      skippedDuplicates++;
+    const existingIdx = keyToIndex.get(k);
+    if (existingIdx !== undefined) {
+      const prev = merged[existingIdx];
+      const changed =
+        String(prev.Score) !== String(row.Score) ||
+        String(prev.Out_of) !== String(row.Out_of) ||
+        (prev.Notes || '') !== (row.Notes || '') ||
+        prev.Category !== row.Category ||
+        prev.Date !== row.Date;
+
+      if (updateExisting && changed) {
+        merged[existingIdx] = { ...row };
+        updatedCount++;
+      } else {
+        skippedDuplicates++;
+      }
       continue;
     }
-    seenKeys.add(k);
+    keyToIndex.set(k, merged.length);
     merged.push({ ...row });
     appendedCount++;
   }
@@ -309,14 +388,15 @@ export function mergeMarksLogRows(
     merged,
     preservedCount: existingRows.length,
     appendedCount,
+    updatedCount,
     skippedDuplicates,
   };
 }
 
 /**
- * Export AY2026-27_Marks_Log.xlsx in the exact 8-column schema.
+ * Build an AY2026-27_Marks_Log.xlsx binary ArrayBuffer in the exact 8-column schema.
  */
-export function downloadMarksLogExcel(rows: MarksLogRow[], filename = 'AY2026-27_Marks_Log.xlsx') {
+export function buildMarksLogExcelBuffer(rows: MarksLogRow[]): ArrayBuffer {
   const ordered = rows.map((r) => ({
     Grade: r.Grade,
     Student: r.Student,
@@ -344,7 +424,25 @@ export function downloadMarksLogExcel(rows: MarksLogRow[], filename = 'AY2026-27
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Marks_Log');
-  XLSX.writeFile(wb, filename);
+  return XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+}
+
+/**
+ * Export AY2026-27_Marks_Log.xlsx in the exact 8-column schema.
+ */
+export function downloadMarksLogExcel(rows: MarksLogRow[], filename = 'AY2026-27_Marks_Log.xlsx') {
+  const buffer = buildMarksLogExcelBuffer(rows);
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**

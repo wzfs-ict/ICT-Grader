@@ -1,5 +1,9 @@
-import { GraderState, UploadLogEntry } from '../types/grader';
-import { parseUploadsLogCsv } from './parsers';
+import { GraderState, MarksLogRow, UploadLogEntry } from '../types/grader';
+import {
+  buildMarksLogExcelBuffer,
+  parseMarksLogExcel,
+  parseUploadsLogCsv,
+} from './parsers';
 
 // Extend Window with File System Access API types safely
 declare global {
@@ -9,6 +13,24 @@ declare global {
       mode?: 'read' | 'readwrite';
       startIn?: 'desktop' | 'documents' | 'downloads' | 'music' | 'pictures' | 'videos';
     }) => Promise<FileSystemDirectoryHandle>;
+    showOpenFilePicker?: (options?: {
+      id?: string;
+      multiple?: boolean;
+      excludeAcceptAllOption?: boolean;
+      types?: {
+        description?: string;
+        accept: Record<string, string[]>;
+      }[];
+    }) => Promise<FileSystemFileHandle[]>;
+    showSaveFilePicker?: (options?: {
+      id?: string;
+      suggestedName?: string;
+      excludeAcceptAllOption?: boolean;
+      types?: {
+        description?: string;
+        accept: Record<string, string[]>;
+      }[];
+    }) => Promise<FileSystemFileHandle>;
   }
 }
 
@@ -200,6 +222,135 @@ export async function saveStateToOneDriveFolder(
   await writable.write(JSON.stringify(state, null, 2));
   await writable.close();
   return new Date().toISOString();
+}
+
+/**
+ * Pick an existing AY2026-27_Marks_Log.xlsx file on disk with read/write permission
+ * so marks can be auto-saved directly into that Excel workbook.
+ */
+export async function pickMarksLogExcelFile(): Promise<{
+  handle: FileSystemFileHandle;
+  filename: string;
+  existingRows: MarksLogRow[];
+}> {
+  if (typeof window === 'undefined' || !window.showOpenFilePicker) {
+    throw new Error('DIRECT_FILE_UNSUPPORTED');
+  }
+
+  const [handle] = await window.showOpenFilePicker({
+    id: 'wzfs-marks-log-xlsx',
+    multiple: false,
+    types: [
+      {
+        description: 'Excel Workbook (.xlsx)',
+        accept: {
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
+        },
+      },
+    ],
+  });
+
+  // Request readwrite permission up front if supported
+  const permHandle = handle as FileSystemFileHandle & {
+    requestPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  };
+  if (typeof permHandle.requestPermission === 'function') {
+    const status = await permHandle.requestPermission({ mode: 'readwrite' });
+    if (status !== 'granted') {
+      throw new Error('Write permission was denied for the selected Excel file.');
+    }
+  }
+
+  const file = await handle.getFile();
+  let existingRows: MarksLogRow[] = [];
+  if (file.size > 0) {
+    existingRows = await parseMarksLogExcel(file);
+  }
+
+  return {
+    handle,
+    filename: handle.name,
+    existingRows,
+  };
+}
+
+/**
+ * Create/choose a destination .xlsx file handle via Save File Picker for direct live saving.
+ */
+export async function createMarksLogExcelFile(
+  suggestedName = 'AY2026-27_Marks_Log.xlsx'
+): Promise<{
+  handle: FileSystemFileHandle;
+  filename: string;
+}> {
+  if (typeof window === 'undefined' || !window.showSaveFilePicker) {
+    throw new Error('DIRECT_FILE_UNSUPPORTED');
+  }
+
+  const handle = await window.showSaveFilePicker({
+    id: 'wzfs-marks-log-xlsx',
+    suggestedName,
+    types: [
+      {
+        description: 'Excel Workbook (.xlsx)',
+        accept: {
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
+        },
+      },
+    ],
+  });
+
+  return {
+    handle,
+    filename: handle.name,
+  };
+}
+
+/**
+ * Write merged MarksLogRows directly to a linked FileSystemFileHandle (.xlsx).
+ */
+export async function writeMarksLogExcelToHandle(
+  handle: FileSystemFileHandle,
+  rows: MarksLogRow[]
+): Promise<string> {
+  const buffer = buildMarksLogExcelBuffer(rows);
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const writable = await handle.createWritable();
+  await writable.write(blob);
+  await writable.close();
+  return new Date().toISOString();
+}
+
+/**
+ * Write merged MarksLogRows to AY2026-27_Marks_Log.xlsx inside a connected OneDrive folder.
+ * If the file already exists in the root folder, updates it there; otherwise saves in GraderData/.
+ */
+export async function writeMarksLogExcelToOneDriveFolder(
+  rootHandle: FileSystemDirectoryHandle,
+  filename: string,
+  rows: MarksLogRow[]
+): Promise<{ savedAt: string; path: string }> {
+  const safeName = filename.toLowerCase().endsWith('.xlsx')
+    ? filename
+    : 'AY2026-27_Marks_Log.xlsx';
+
+  const existingInRoot = await tryGetFileHandle(rootHandle, safeName);
+  let targetHandle: FileSystemFileHandle;
+  let path: string;
+
+  if (existingInRoot) {
+    targetHandle = existingInRoot;
+    path = safeName;
+  } else {
+    const graderDataDir = await rootHandle.getDirectoryHandle('GraderData', { create: true });
+    targetHandle = await graderDataDir.getFileHandle(safeName, { create: true });
+    path = `GraderData/${safeName}`;
+  }
+
+  const savedAt = await writeMarksLogExcelToHandle(targetHandle, rows);
+  return { savedAt, path };
 }
 
 /**

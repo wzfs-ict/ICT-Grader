@@ -123,6 +123,57 @@ function similarity(a: string, b: string): number {
 }
 
 /**
+ * Canonicalize school IDs so formatting variants match cleanly:
+ *   "WZFS310199"  -> "wzfs:31:199"
+ *   "WZFS31199S1" -> "wzfs:31:199"
+ *   "WZFS310096"  -> "wzfs:31:96"
+ *   "WZFS31096"   -> "wzfs:31:96"
+ */
+export function canonicalStudentId(id?: string): string {
+  if (!id) return '';
+  const cleaned = id.trim().toLowerCase().replace(/\s+/g, '');
+  if (!cleaned || cleaned.includes('@')) return '';
+  // Match prefix letters + 2-digit cohort + optional leading zeros + sequence digits + optional S1/S2 suffix
+  const wzfsMatch = cleaned.match(/^([a-z]+)(\d{2})0*(\d+)(?:s\d+)?$/i);
+  if (wzfsMatch) {
+    const [, prefix, cohort, seq] = wzfsMatch;
+    return `${prefix}:${cohort}:${seq}`;
+  }
+  return cleaned;
+}
+
+/**
+ * Extract any nicknames inside parentheses, e.g.:
+ *   "YouAi (Annie) Feng" -> ["annie"]
+ *   "Jeongyeon (Chris) Lee" -> ["chris"]
+ */
+function extractParenthesizedNames(value?: string): string[] {
+  if (!value) return [];
+  const results: string[] = [];
+  const regex = /\(([^)]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(value)) !== null) {
+    const inner = normalizeText(m[1]);
+    if (inner.length >= 2 && !/^g?\d+$/.test(inner)) {
+      results.push(inner);
+    }
+  }
+  return results;
+}
+
+/**
+ * Extract clean tokens from email/username/uniqueUserId-as-email (e.g. "eunbichoi.silvia2031@zhongshischool.org" -> ["eunbichoi", "silvia"])
+ */
+function extractHandleTokens(value?: string): string[] {
+  if (!value) return [];
+  const localPart = value.trim().toLowerCase().split('@')[0];
+  return localPart
+    .split(/[._\-\s]+/)
+    .map((t) => t.replace(/\d+$/g, '').replace(/^\d+/g, ''))
+    .filter((t) => t.length >= 3);
+}
+
+/**
  * Build searchable candidate names for a student record.
  */
 function getStudentNameVariants(student: SchoologyStudent): string[] {
@@ -139,6 +190,21 @@ function getStudentNameVariants(student: SchoologyStudent): string[] {
   add(`${student.firstName}${student.lastName}`);
   add(student.firstName);
   add(student.calledName);
+
+  // Extract parenthesized nicknames like "YouAi (Annie) Feng" -> "annie", "annie feng"
+  const nickNames = [
+    ...extractParenthesizedNames(student.firstName),
+    ...extractParenthesizedNames(student.fullName),
+    ...extractParenthesizedNames(student.masterFullName),
+  ];
+  for (const nick of nickNames) {
+    add(nick);
+    if (student.lastName) {
+      add(`${nick} ${student.lastName}`);
+      add(`${student.lastName} ${nick}`);
+    }
+  }
+
   if (student.calledName && student.lastName) {
     add(`${student.calledName} ${student.lastName}`);
     add(`${student.lastName} ${student.calledName}`);
@@ -148,13 +214,20 @@ function getStudentNameVariants(student: SchoologyStudent): string[] {
   add(student.username);
   if (student.email) {
     add(student.email.split('@')[0]);
+    for (const tok of extractHandleTokens(student.email)) add(tok);
+  }
+  if (student.uniqueUserId && student.uniqueUserId.includes('@')) {
+    for (const tok of extractHandleTokens(student.uniqueUserId)) add(tok);
+  }
+  if (student.username) {
+    for (const tok of extractHandleTokens(student.username)) add(tok);
   }
   return Array.from(variants);
 }
 
 /**
  * Cross-map a Master Student List onto per-grade Schoology rosters.
- * Matches by Unique User ID == New ID, username == email prefix, or name overlap.
+ * Matches by Unique User ID == New ID (including canonical WZFS variants), username == email prefix, or name overlap.
  */
 export function crossMapMasterList(
   rosters: Record<Grade, SchoologyStudent[]>,
@@ -180,25 +253,33 @@ export function crossMapMasterList(
 
     updatedRosters[grade] = rosters[grade].map((student) => {
       const sId = student.uniqueUserId.trim().toLowerCase();
+      const sCanonId = canonicalStudentId(student.uniqueUserId);
       const sUser = student.username.trim().toLowerCase();
       const sFull = normalizeText(student.fullName);
       const sFirst = normalizeText(student.firstName);
       const sLast = normalizeText(student.lastName);
+      const sNicks = extractParenthesizedNames(student.fullName);
 
-      // 1. Direct ID match
-      let match = pool.find(
-        (m) => sId && m.newId && m.newId.trim().toLowerCase() === sId
-      );
+      // 1. Direct or canonical ID match (e.g. WZFS31199S1 == WZFS310199)
+      let match = pool.find((m) => {
+        const mId = m.newId.trim().toLowerCase();
+        if (sId && mId && mId === sId) return true;
+        const mCanon = canonicalStudentId(m.newId);
+        return Boolean(sCanonId && mCanon && sCanonId === mCanon);
+      });
 
-      // 2. Email prefix == Schoology username
-      if (!match && sUser) {
+      // 2. Email prefix == Schoology username or Unique User ID email
+      if (!match) {
         match = pool.find((m) => {
-          const emailPrefix = m.email.trim().toLowerCase().split('@')[0];
-          return emailPrefix && emailPrefix === sUser;
+          const mEmail = m.email.trim().toLowerCase();
+          if (!mEmail) return false;
+          if (sId && sId === mEmail) return true;
+          const emailPrefix = mEmail.split('@')[0];
+          return Boolean(emailPrefix && (emailPrefix === sUser || emailPrefix === sId));
         });
       }
 
-      // 3. Name matching (Full Name, CalledName + Last Name, First + Last)
+      // 3. Name matching (Full Name, parenthesized nickname, CalledName + Last Name, First + Last)
       if (!match) {
         let bestScore = 0;
         let bestMaster: MasterStudent | undefined;
@@ -212,6 +293,8 @@ export function crossMapMasterList(
           let score = 0;
           if (mFull === sFull) {
             score = 1.0;
+          } else if (mCalled && sNicks.includes(mCalled) && mFull.includes(sLast)) {
+            score = 0.97;
           } else if (mCalled && sFirst && mCalled === sFirst && mFull.includes(sLast)) {
             score = 0.96;
           } else if (sTokens.length >= 2 && sTokens.every((t) => mTokens.has(t))) {
@@ -298,14 +381,16 @@ function scorePool(
       if (matchedTokens >= 2) {
         studentBest = Math.max(studentBest, 0.91);
       } else if (matchedTokens >= 1) {
+        const nickNames = extractParenthesizedNames(student.fullName);
         const firstOrCalledHit = rawTokens.some(
           (rt) =>
             rt === normalizeText(student.firstName) ||
+            nickNames.includes(rt) ||
             (student.calledName && rt === normalizeText(student.calledName))
         );
         studentBest = Math.max(
           studentBest,
-          firstOrCalledHit ? 0.78 : 0.62 * tokenRatio + 0.2
+          firstOrCalledHit ? 0.84 : 0.62 * tokenRatio + 0.2
         );
       }
     }
@@ -350,26 +435,31 @@ export function matchRawStudentName(
     : allStudents;
   const searchPool = gradePool.length > 0 ? gradePool : allStudents;
 
+  const matchesStudentId = (s: SchoologyStudent, rawId: string, canonId: string): boolean => {
+    const sUid = s.uniqueUserId.trim().toLowerCase();
+    const sNew = (s.newId || '').trim().toLowerCase();
+    if (sUid === rawId || (sNew && sNew === rawId)) return true;
+    if (canonId) {
+      if (canonicalStudentId(s.uniqueUserId) === canonId) return true;
+      if (s.newId && canonicalStudentId(s.newId) === canonId) return true;
+    }
+    return false;
+  };
+
   const findById = (idCandidate: string): SchoologyStudent | undefined => {
     const target = idCandidate.trim().toLowerCase();
     if (!target) return undefined;
+    const canonTarget = canonicalStudentId(target);
     return (
-      searchPool.find(
-        (s) =>
-          (s.uniqueUserId && s.uniqueUserId.trim().toLowerCase() === target) ||
-          (s.newId && s.newId.trim().toLowerCase() === target)
-      ) ||
-      allStudents.find(
-        (s) =>
-          (s.uniqueUserId && s.uniqueUserId.trim().toLowerCase() === target) ||
-          (s.newId && s.newId.trim().toLowerCase() === target)
-      )
+      searchPool.find((s) => matchesStudentId(s, target, canonTarget)) ||
+      allStudents.find((s) => matchesStudentId(s, target, canonTarget))
     );
   };
 
   // Tier 1: Structured Lab Website Tag "Student_ID - CalledName (Grade)"
   const structured = parseStructuredLabTag(trimmed);
   if (structured) {
+    // 1a. Exact or canonical ID match (e.g. WZFS310199 <-> WZFS31199S1)
     const byId = findById(structured.studentId);
     if (byId) {
       return {
@@ -383,21 +473,98 @@ export function matchRawStudentName(
         needsConfirmation: false,
       };
     }
+
+    // 1b. Check Confirmed Alias Memory before fuzzy fallback
+    const aliasedFromTag = aliases[aliasKey];
+    if (aliasedFromTag) {
+      const aliasedStudent = allStudents.find((s) => s.key === aliasedFromTag);
+      if (aliasedStudent) {
+        return {
+          studentKey: aliasedStudent.key,
+          student: aliasedStudent,
+          confidence: 100,
+          method: 'alias',
+          parsedTagId: structured.studentId,
+          parsedTagCalledName: structured.calledName,
+          parsedTagGrade: structured.grade,
+          needsConfirmation: false,
+        };
+      }
+    }
+
+    // 1c. Match CalledName against firstName, calledName, parenthesized nickname "(Annie)"/"(Chris)", or email/username token ("silvia")
     const tagGradePool = structured.grade
       ? allStudents.filter((s) => s.grade === structured.grade)
       : searchPool;
     const calledNorm = normalizeText(structured.calledName);
-    const byCalled = tagGradePool.find(
-      (s) =>
+
+    const exactCalledMatches = tagGradePool.filter((s) => {
+      const nicks = extractParenthesizedNames(s.fullName);
+      const handleTokens = [
+        ...extractHandleTokens(s.email),
+        ...extractHandleTokens(s.username),
+        ...extractHandleTokens(s.uniqueUserId),
+      ];
+      return (
         normalizeText(s.calledName || '') === calledNorm ||
         normalizeText(s.firstName) === calledNorm ||
-        normalizeText(s.fullName) === calledNorm
-    );
-    if (byCalled) {
+        normalizeText(s.fullName) === calledNorm ||
+        nicks.includes(calledNorm) ||
+        handleTokens.includes(calledNorm)
+      );
+    });
+
+    if (exactCalledMatches.length === 1) {
+      const matched = exactCalledMatches[0];
       return {
-        studentKey: byCalled.key,
-        student: byCalled,
+        studentKey: matched.key,
+        student: matched,
         confidence: 99,
+        method: 'structured_tag',
+        parsedTagId: structured.studentId,
+        parsedTagCalledName: structured.calledName,
+        parsedTagGrade: structured.grade,
+        needsConfirmation: false,
+      };
+    }
+
+    // 1d. Close spelling match on CalledName inside that grade (e.g., "Silvia" <-> "Shilvia", "Siah" <-> "Sia")
+    let bestCalledStudent: SchoologyStudent | null = null;
+    let bestCalledSim = 0;
+    let secondBestCalledSim = 0;
+    if (calledNorm.length >= 3) {
+      for (const s of tagGradePool) {
+        const candidates = [
+          normalizeText(s.firstName),
+          normalizeText(s.calledName || ''),
+          ...extractParenthesizedNames(s.fullName),
+          ...extractHandleTokens(s.email),
+          ...extractHandleTokens(s.uniqueUserId),
+        ].filter((c) => c.length >= 3);
+        let studentBest = 0;
+        for (const c of candidates) {
+          const sim = similarity(calledNorm, c);
+          if (sim > studentBest) studentBest = sim;
+        }
+        if (studentBest > bestCalledSim) {
+          secondBestCalledSim = bestCalledSim;
+          bestCalledSim = studentBest;
+          bestCalledStudent = s;
+        } else if (studentBest > secondBestCalledSim) {
+          secondBestCalledSim = studentBest;
+        }
+      }
+    }
+
+    const isClearUniqueSpelling =
+      bestCalledSim >= 0.82 ||
+      (bestCalledSim >= 0.75 && bestCalledSim - secondBestCalledSim >= 0.25);
+
+    if (bestCalledStudent && isClearUniqueSpelling) {
+      return {
+        studentKey: bestCalledStudent.key,
+        student: bestCalledStudent,
+        confidence: Math.round(bestCalledSim * 100),
         method: 'structured_tag',
         parsedTagId: structured.studentId,
         parsedTagCalledName: structured.calledName,
@@ -407,27 +574,34 @@ export function matchRawStudentName(
     }
   }
 
-  // Tier 2: Future-proof Direct ID rule (Unique User ID or New ID appears anywhere in rawName)
+  // Tier 2: Future-proof Direct ID rule (Unique User ID, New ID, or canonical WZFS ID appears in rawName)
   const rawLower = trimmed.toLowerCase();
-  const idMatch =
-    searchPool.find(
-      (s) =>
-        (s.uniqueUserId &&
-          s.uniqueUserId.trim().length >= 4 &&
-          rawLower.includes(s.uniqueUserId.trim().toLowerCase())) ||
-        (s.newId &&
-          s.newId.trim().length >= 4 &&
-          rawLower.includes(s.newId.trim().toLowerCase()))
-    ) ||
-    allStudents.find(
-      (s) =>
-        (s.uniqueUserId &&
-          s.uniqueUserId.trim().length >= 4 &&
-          rawLower.includes(s.uniqueUserId.trim().toLowerCase())) ||
-        (s.newId &&
-          s.newId.trim().length >= 4 &&
-          rawLower.includes(s.newId.trim().toLowerCase()))
-    );
+  const rawIdTokens = (trimmed.match(/[A-Za-z]{2,}\d{4,}[A-Za-z0-9]*/g) || [])
+    .map((tok) => canonicalStudentId(tok))
+    .filter(Boolean);
+
+  const matchesRawId = (s: SchoologyStudent): boolean => {
+    if (
+      (s.uniqueUserId &&
+        s.uniqueUserId.trim().length >= 4 &&
+        rawLower.includes(s.uniqueUserId.trim().toLowerCase())) ||
+      (s.newId &&
+        s.newId.trim().length >= 4 &&
+        rawLower.includes(s.newId.trim().toLowerCase()))
+    ) {
+      return true;
+    }
+    if (rawIdTokens.length > 0) {
+      const sUidCanon = canonicalStudentId(s.uniqueUserId);
+      const sNewCanon = canonicalStudentId(s.newId);
+      return rawIdTokens.some(
+        (tok) => (sUidCanon && sUidCanon === tok) || (sNewCanon && sNewCanon === tok)
+      );
+    }
+    return false;
+  };
+
+  const idMatch = searchPool.find(matchesRawId) || allStudents.find(matchesRawId);
 
   if (idMatch) {
     return {
@@ -455,9 +629,9 @@ export function matchRawStudentName(
   }
 
   // Tier 4 & 5: Exact Name & Fuzzy Matching (with smart cross-grade check!)
-  const cleanedRaw = stripGradeTokens(trimmed);
+  const cleanedRaw = structured ? normalizeText(structured.calledName) : stripGradeTokens(trimmed);
   const rawTokens = cleanedRaw.split(' ').filter((t) => t.length >= 2);
-  const inlineGrade = detectGradeFromString(trimmed);
+  const inlineGrade = structured?.grade || detectGradeFromString(trimmed);
 
   // If the student explicitly wrote "G9" / "G10" / "G8" in their name, search that grade first
   const primaryPool =

@@ -26,9 +26,13 @@ interface ExportSyncViewProps {
   state: GraderState;
   connectedFolderName: string | null;
   lastOneDriveSync: string | null;
+  linkedMarksFilename: string | null;
+  lastMarksFileSave: string | null;
   hasPreSyncBackup: boolean;
   onConnectOneDrive: () => void;
   onSaveToOneDrive: () => void;
+  onLinkMarksFile: () => void;
+  onSaveMarksNow: () => void;
   onRestorePreSyncBackup: () => void;
   onUpdateState: (updater: (prev: GraderState) => GraderState) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning') => void;
@@ -50,9 +54,13 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
   state,
   connectedFolderName,
   lastOneDriveSync,
+  linkedMarksFilename,
+  lastMarksFileSave,
   hasPreSyncBackup,
   onConnectOneDrive,
   onSaveToOneDrive,
+  onLinkMarksFile,
+  onSaveMarksNow,
   onRestorePreSyncBackup,
   onUpdateState,
   onNotify,
@@ -255,7 +263,7 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
     }));
 
     onNotify(
-      `Exported ${filename}: ${marksLogMergePreview.preservedCount} preserved + ${marksLogMergePreview.appendedCount} newly appended (${marksLogMergePreview.skippedDuplicates} duplicates prevented).`,
+      `Exported ${filename}: ${marksLogMergePreview.preservedCount} preserved, +${marksLogMergePreview.appendedCount} new, ${marksLogMergePreview.updatedCount} updated (${marksLogMergePreview.skippedDuplicates} unchanged).`,
       'success'
     );
   };
@@ -464,14 +472,24 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
                 e.target.value = '';
               }}
             />
-            <button
-              type="button"
-              onClick={() => excelInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Load Existing .xlsx
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onLinkMarksFile}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                {linkedMarksFilename ? 'Switch Linked .xlsx' : 'Link .xlsx (Auto-Save)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => excelInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import .xlsx
+              </button>
+            </div>
           </div>
 
           <div className="p-4 flex-1 space-y-4">
@@ -483,13 +501,14 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
                 </div>
               </div>
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">New to Append</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">New / Updated</div>
                 <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                   +{marksLogMergePreview.appendedCount}
+                  {marksLogMergePreview.updatedCount > 0 ? ` / ${marksLogMergePreview.updatedCount}` : ''}
                 </div>
               </div>
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Duplicates Skipped</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Unchanged</div>
                 <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-600 dark:text-slate-400">
                   {marksLogMergePreview.skippedDuplicates}
                 </div>
@@ -506,9 +525,17 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
               <div className="pt-1 text-slate-500 dark:text-slate-400">
                 Active base workbook:{' '}
                 <span className="font-mono text-slate-700 dark:text-slate-300">
-                  {state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx (new)'}
+                  {linkedMarksFilename || state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx (new)'}
                 </span>
               </div>
+              {linkedMarksFilename && (
+                <div className="text-emerald-700 dark:text-emerald-400 font-medium">
+                  Live Auto-Save linked to {linkedMarksFilename}
+                  {lastMarksFileSave
+                    ? ` · Last written ${new Date(lastMarksFileSave).toLocaleTimeString()}`
+                    : ''}
+                </div>
+              )}
             </div>
           </div>
 
@@ -516,15 +543,28 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
             <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               Total after merge: {marksLogMergePreview.merged.length} rows
             </div>
-            <button
-              type="button"
-              disabled={marksLogMergePreview.merged.length === 0}
-              onClick={handleExportMarksLog}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-40 transition-opacity cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <FileSpreadsheet className="w-4 h-4" />
-              Download AY2026-27_Marks_Log.xlsx
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {linkedMarksFilename && (
+                <button
+                  type="button"
+                  disabled={marksLogMergePreview.merged.length === 0}
+                  onClick={onSaveMarksNow}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  Save to {linkedMarksFilename} Now
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={marksLogMergePreview.merged.length === 0}
+                onClick={handleExportMarksLog}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-40 transition-opacity cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                Download .xlsx Copy
+              </button>
+            </div>
           </div>
         </section>
       </div>
