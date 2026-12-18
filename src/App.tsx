@@ -4,23 +4,26 @@ import {
   BookOpenCheck,
   Database,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   FolderCheck,
   FolderOpen,
   History,
   Inbox,
+  LayoutGrid,
   Moon,
   Save,
   Sun,
   Users,
 } from 'lucide-react';
 import { ExportSyncView } from './components/ExportSyncView';
+import { DEFAULT_HUB_LINKS, IctHubView } from './components/IctHubView';
 import { LabSubmissionsView } from './components/LabSubmissionsView';
 import { MarksHistoryView } from './components/MarksHistoryView';
 import { NotebookExamsView } from './components/NotebookExamsView';
 import { RosterMappingView } from './components/RosterMappingView';
 import { createDemoState, createEmptyState } from './data/demoData';
-import { ActiveTab, GraderState } from './types/grader';
+import { ActiveTab, GraderState, HubLink } from './types/grader';
 import {
   connectOneDriveFolder,
   pickMarksLogExcelFile,
@@ -40,6 +43,19 @@ import { hasMeaningfulState, mergeGraderStates } from './utils/stateMerge';
 const REAL_STORAGE_KEY = 'wzfs_ict_grader_real_state_v1';
 const PRE_SYNC_BACKUP_KEY = 'wzfs_ict_grader_pre_sync_backup_v1';
 const THEME_STORAGE_KEY = 'wzfs_ict_grader_theme_v1';
+const HUB_LINKS_STORAGE_KEY = 'wzfs_ict_hub_links_v1';
+
+function loadSavedHubLinks(): HubLink[] {
+  try {
+    const raw = localStorage.getItem(HUB_LINKS_STORAGE_KEY);
+    if (!raw) return DEFAULT_HUB_LINKS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed as HubLink[];
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_HUB_LINKS;
+}
 
 function loadSavedStateFromKey(key: string): GraderState | null {
   try {
@@ -70,6 +86,7 @@ const TAB_CONFIG: {
   { id: 'history', label: 'Marks History', breadcrumb: 'Marks History', icon: History },
   { id: 'roster', label: 'Roster & Mapping', breadcrumb: 'Roster & Mapping', icon: Users },
   { id: 'export', label: 'Export & Sync', breadcrumb: 'Export & Sync', icon: Download },
+  { id: 'hub', label: 'ICT Hub', breadcrumb: 'ICT Hub', icon: LayoutGrid },
 ];
 
 export default function App() {
@@ -89,6 +106,16 @@ export default function App() {
     hasRealData && initialReal ? initialReal : createDemoState()
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>('submissions');
+  const [hubLinks, setHubLinks] = useState<HubLink[]>(() => loadSavedHubLinks());
+
+  const handleUpdateHubLinks = useCallback((next: HubLink[]) => {
+    setHubLinks(next);
+    try {
+      localStorage.setItem(HUB_LINKS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   // Theme state synced cleanly with <html class="dark">
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -610,6 +637,28 @@ export default function App() {
               </button>
             );
           })}
+
+          {/* Quick-Launch External ICT Sites */}
+          {hubLinks.length > 0 && (
+            <div className="pt-4 mt-3 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <div className="px-3 pb-1 text-[11px] font-medium uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                ICT Sites
+              </div>
+              {hubLinks.map((site) => (
+                <a
+                  key={site.id}
+                  href={site.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+                  title={`${site.title} — ${site.url}`}
+                >
+                  <span className="truncate">{site.title}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0 text-slate-400" />
+                </a>
+              ))}
+            </div>
+          )}
         </nav>
 
         {/* Quiet Workspace Summary Footer */}
@@ -827,6 +876,14 @@ export default function App() {
               onSaveMarksNow={handleSaveMarksNow}
               onRestorePreSyncBackup={handleRestorePreSyncBackup}
               onUpdateState={handleUpdateState}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'hub' && (
+            <IctHubView
+              links={hubLinks}
+              onChangeLinks={handleUpdateHubLinks}
               onNotify={notify}
             />
           )}

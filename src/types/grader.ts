@@ -182,9 +182,19 @@ export interface PreviewableFile {
   };
 }
 
+export interface HubLink {
+  id: string;
+  title: string;
+  subtitle: string;
+  url: string;
+  category: 'classroom' | 'local' | 'study' | 'other';
+  subLinks?: { label: string; url: string }[];
+}
+
 export type ActiveTab =
   | 'submissions'
   | 'notebook'
   | 'history'
   | 'roster'
-  | 'export';
+  | 'export'
+  | 'hub';
