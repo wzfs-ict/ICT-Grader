@@ -44,13 +44,55 @@ const REAL_STORAGE_KEY = 'wzfs_ict_grader_real_state_v1';
 const PRE_SYNC_BACKUP_KEY = 'wzfs_ict_grader_pre_sync_backup_v1';
 const THEME_STORAGE_KEY = 'wzfs_ict_grader_theme_v1';
 const HUB_LINKS_STORAGE_KEY = 'wzfs_ict_hub_links_v1';
+const HUB_SEEDED_IDS_KEY = 'wzfs_ict_hub_seeded_ids_v1';
 
 function loadSavedHubLinks(): HubLink[] {
   try {
     const raw = localStorage.getItem(HUB_LINKS_STORAGE_KEY);
-    if (!raw) return DEFAULT_HUB_LINKS;
+    if (!raw) {
+      localStorage.setItem(
+        HUB_SEEDED_IDS_KEY,
+        JSON.stringify(DEFAULT_HUB_LINKS.map((l) => l.id))
+      );
+      return DEFAULT_HUB_LINKS;
+    }
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed as HubLink[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      let migrated = false;
+      const saved = (parsed as HubLink[]).map((item) => {
+        if (
+          item.id === 'computing-study-guide' &&
+          item.url.toLowerCase().includes('computingstudyguide.vercel.app')
+        ) {
+          migrated = true;
+          return {
+            ...item,
+            title: 'Computing Study Guide (WZFS Go)',
+            subtitle: 'Computing & IGCSE revision guide and synced student resources on GitHub Pages',
+            url: 'https://wzfs-ict.github.io/wzfsgo/',
+          };
+        }
+        return item;
+      });
+      const seededRaw = localStorage.getItem(HUB_SEEDED_IDS_KEY);
+      const seededIds = new Set<string>(
+        seededRaw ? (JSON.parse(seededRaw) as string[]) : saved.map((l) => l.id)
+      );
+      const existingIds = new Set(saved.map((l) => l.id));
+      const newlyAddedDefaults = DEFAULT_HUB_LINKS.filter(
+        (d) => !existingIds.has(d.id) && !seededIds.has(d.id)
+      );
+      if (newlyAddedDefaults.length > 0 || migrated) {
+        const merged = [...saved, ...newlyAddedDefaults];
+        localStorage.setItem(HUB_LINKS_STORAGE_KEY, JSON.stringify(merged));
+        localStorage.setItem(
+          HUB_SEEDED_IDS_KEY,
+          JSON.stringify([...seededIds, ...newlyAddedDefaults.map((d) => d.id)])
+        );
+        return merged;
+      }
+      return saved;
+    }
   } catch {
     // Ignore storage errors
   }

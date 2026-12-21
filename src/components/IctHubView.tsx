@@ -4,6 +4,7 @@ import {
   Check,
   ClipboardCopy,
   ExternalLink,
+  FolderGit2,
   Globe,
   Mountain,
   Pencil,
@@ -35,10 +36,17 @@ export const DEFAULT_HUB_LINKS: HubLink[] = [
     ],
   },
   {
+    id: 'mrjoshua-resource-creator',
+    title: 'Resource Creator & GitHub Sync',
+    subtitle: 'Create lesson resources and sync between Lab Website resources and external Vercel site',
+    url: 'https://mrjoshua.ai.studio/',
+    category: 'creator',
+  },
+  {
     id: 'computing-study-guide',
-    title: 'Computing Study Guide',
-    subtitle: 'Computing & IGCSE revision guide (edit URL anytime if redeployed on Vercel)',
-    url: 'https://computingstudyguide.vercel.app/',
+    title: 'Computing Study Guide (WZFS Go)',
+    subtitle: 'Computing & IGCSE revision guide and synced student resources on GitHub Pages',
+    url: 'https://wzfs-ict.github.io/wzfsgo/',
     category: 'study',
   },
 ];
@@ -76,6 +84,7 @@ interface IctHubViewProps {
 const CATEGORY_ICON: Record<HubLink['category'], React.ComponentType<{ className?: string }>> = {
   classroom: Mountain,
   local: Server,
+  creator: FolderGit2,
   study: BookOpen,
   other: Globe,
 };
@@ -83,6 +92,7 @@ const CATEGORY_ICON: Record<HubLink['category'], React.ComponentType<{ className
 const CATEGORY_LABEL: Record<HubLink['category'], string> = {
   classroom: 'Classroom App',
   local: 'Local LAN Server',
+  creator: 'Resource & GitHub Sync',
   study: 'Study Resource',
   other: 'External Link',
 };
@@ -319,6 +329,7 @@ export const IctHubView: React.FC<IctHubViewProps> = ({
               >
                 <option value="classroom">Classroom App</option>
                 <option value="local">Local LAN Server</option>
+                <option value="creator">Resource &amp; GitHub Sync</option>
                 <option value="study">Study Resource</option>
                 <option value="other">External Link</option>
               </select>
@@ -429,6 +440,7 @@ export const IctHubView: React.FC<IctHubViewProps> = ({
                     >
                       <option value="classroom">Classroom App</option>
                       <option value="local">Local LAN Server</option>
+                      <option value="creator">Resource &amp; GitHub Sync</option>
                       <option value="study">Study Resource</option>
                       <option value="other">External Link</option>
                     </select>

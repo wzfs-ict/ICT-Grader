@@ -187,7 +187,7 @@ export interface HubLink {
   title: string;
   subtitle: string;
   url: string;
-  category: 'classroom' | 'local' | 'study' | 'other';
+  category: 'classroom' | 'local' | 'study' | 'creator' | 'other';
   subLinks?: { label: string; url: string }[];
 }
 
