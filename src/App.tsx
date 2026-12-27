@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   FolderCheck,
   FolderOpen,
+  HeartHandshake,
   History,
   Inbox,
   LayoutGrid,
@@ -16,6 +17,7 @@ import {
   Sun,
   Users,
 } from 'lucide-react';
+import { CoreValuesView } from './components/CoreValuesView';
 import { ExportSyncView } from './components/ExportSyncView';
 import { DEFAULT_HUB_LINKS, IctHubView } from './components/IctHubView';
 import { LabSubmissionsView } from './components/LabSubmissionsView';
@@ -126,6 +128,7 @@ const TAB_CONFIG: {
   { id: 'submissions', label: 'Lab Submissions', breadcrumb: 'Lab Submissions', icon: Inbox },
   { id: 'notebook', label: 'Notebook & Exams', breadcrumb: 'Notebook & Exams', icon: BookOpenCheck },
   { id: 'history', label: 'Marks History', breadcrumb: 'Marks History', icon: History },
+  { id: 'coreValues', label: 'Core Values', breadcrumb: 'Core Values (20%)', icon: HeartHandshake },
   { id: 'roster', label: 'Roster & Mapping', breadcrumb: 'Roster & Mapping', icon: Users },
   { id: 'export', label: 'Export & Sync', breadcrumb: 'Export & Sync', icon: Download },
   { id: 'hub', label: 'ICT Hub', breadcrumb: 'ICT Hub', icon: LayoutGrid },
@@ -241,6 +244,8 @@ export default function App() {
           const liveRows = collectAllLiveMarksLogRows(state);
           const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, {
             updateExisting: true,
+            rosters: state.rosters,
+            aliases: state.aliases,
           });
           if (merged.length > 0) {
             const filename = state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx';
@@ -268,6 +273,8 @@ export default function App() {
         const liveRows = collectAllLiveMarksLogRows(state);
         const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, {
           updateExisting: true,
+          rosters: state.rosters,
+          aliases: state.aliases,
         });
         const ts = await writeMarksLogExcelToHandle(marksFileHandle, merged);
         setLastMarksFileSave(ts);
@@ -412,7 +419,11 @@ export default function App() {
       const ts = await saveStateToOneDriveFolder(dirHandle, state);
       setLastOneDriveSync(ts);
       const liveRows = collectAllLiveMarksLogRows(state);
-      const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, { updateExisting: true });
+      const { merged } = mergeMarksLogRows(state.marksLogRows, liveRows, {
+        updateExisting: true,
+        rosters: state.rosters,
+        aliases: state.aliases,
+      });
       if (merged.length > 0) {
         const filename = state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx';
         const res = await writeMarksLogExcelToOneDriveFolder(dirHandle, filename, merged);
@@ -440,9 +451,15 @@ export default function App() {
       // Merge existing rows from file + any rows already in memory + all live Lab & Notebook marks
       const baseCombined = mergeMarksLogRows(picked.existingRows, state.marksLogRows, {
         updateExisting: false,
+        rosters: state.rosters,
+        aliases: state.aliases,
       }).merged;
       const liveRows = collectAllLiveMarksLogRows(state);
-      const result = mergeMarksLogRows(baseCombined, liveRows, { updateExisting: true });
+      const result = mergeMarksLogRows(baseCombined, liveRows, {
+        updateExisting: true,
+        rosters: state.rosters,
+        aliases: state.aliases,
+      });
 
       setIsSavingMarksFile(true);
       const ts = await writeMarksLogExcelToHandle(picked.handle, result.merged);
@@ -490,7 +507,11 @@ export default function App() {
    */
   const handleSaveMarksNow = async () => {
     const liveRows = collectAllLiveMarksLogRows(state);
-    const result = mergeMarksLogRows(state.marksLogRows, liveRows, { updateExisting: true });
+    const result = mergeMarksLogRows(state.marksLogRows, liveRows, {
+      updateExisting: true,
+      rosters: state.rosters,
+      aliases: state.aliases,
+    });
     const filename = linkedMarksFilename || state.marksLogFilename || 'AY2026-27_Marks_Log.xlsx';
 
     // Always commit merged rows to local workspace state & localStorage immediately
@@ -890,6 +911,14 @@ export default function App() {
 
           {activeTab === 'history' && (
             <MarksHistoryView
+              state={state}
+              onUpdateState={handleUpdateState}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'coreValues' && (
+            <CoreValuesView
               state={state}
               onUpdateState={handleUpdateState}
               onNotify={notify}

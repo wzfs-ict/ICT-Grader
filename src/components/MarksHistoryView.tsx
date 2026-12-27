@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Clock,
   FileSpreadsheet,
+  GitMerge,
   Search,
   Table2,
   Upload,
@@ -13,7 +14,12 @@ import {
   GraderState,
   MarksLogRow,
 } from '../types/grader';
-import { detectGradeFromString, normalizeText } from '../utils/matching';
+import {
+  detectGradeFromString,
+  normalizeAliasKey,
+  normalizeText,
+  resolveMarksLogStudent,
+} from '../utils/matching';
 import { parseMarksLogExcel } from '../utils/parsers';
 import { ASSESSMENT_CATEGORIES, scaleRawScoreTo100, sumRubric } from '../utils/rubric';
 
@@ -89,9 +95,16 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
   };
 
   // Combine retained AY2026-27_Marks_Log.xlsx rows + newly graded Lab Tasks + Notebook Assessments for selectedGrade
-  const { studentsList, taskColumns, cellLookup, combinedRows } = useMemo(() => {
+  const {
+    studentsList,
+    taskColumns,
+    cellLookup,
+    combinedRows,
+    mergedNamePairs,
+    unmatchedExcelNames,
+  } = useMemo(() => {
     const roster = state.rosters[selectedGrade];
-    const studentNameSet = new Map<string, string>(); // normName -> displayName
+    const studentNameSet = new Map<string, string>(); // normCanonicalName -> displayName
 
     for (const s of roster) {
       studentNameSet.set(normalizeText(s.fullName), s.fullName);
@@ -99,22 +112,44 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
 
     const tasksMap = new Map<string, MatrixTaskColumn>();
     const cells = new Map<string, MatrixCell>(); // `${normStudent}::${normTask}` -> cell
-    const rowsForList: (MarksLogRow & { source: 'excel' | 'lab' | 'notebook' })[] = [];
+    const rowsForList: (MarksLogRow & {
+      source: 'excel' | 'lab' | 'notebook';
+      originalStudentName?: string;
+    })[] = [];
+
+    const mergedPairsMap = new Map<string, string>(); // rawExcelName -> canonicalFullName
+    const unmatchedNamesSet = new Set<string>();
 
     const checkExported = (taskName: string) => {
       const exact = state.schoologyExports[`${selectedGrade}::${taskName}`];
       return { exported: Boolean(exact), exportedAt: exact?.exportedAt };
     };
 
-    // 1. Retained AY2026-27_Marks_Log.xlsx rows
+    // 1. Retained AY2026-27_Marks_Log.xlsx rows (resolved onto canonical Schoology roster names!)
     for (const row of state.marksLogRows) {
       const rowGrade = detectGradeFromString(row.Grade);
       if (rowGrade !== selectedGrade) continue;
 
-      const normStudent = normalizeText(row.Student);
+      const resolved = resolveMarksLogStudent(
+        row.Student,
+        roster,
+        state.aliases,
+        selectedGrade
+      );
+      const canonicalDisplay = resolved ? resolved.fullName : row.Student;
+      const normStudent = normalizeText(canonicalDisplay);
       const normTask = normalizeText(row.Task);
+
+      if (resolved) {
+        if (normalizeText(row.Student) !== normalizeText(resolved.fullName)) {
+          mergedPairsMap.set(row.Student, resolved.fullName);
+        }
+      } else if (roster.length > 0) {
+        unmatchedNamesSet.add(row.Student);
+      }
+
       if (!studentNameSet.has(normStudent)) {
-        studentNameSet.set(normStudent, row.Student);
+        studentNameSet.set(normStudent, canonicalDisplay);
       }
 
       if (!tasksMap.has(normTask)) {
@@ -145,7 +180,13 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
         notes: row.Notes,
         source: 'excel',
       });
-      rowsForList.push({ ...row, source: 'excel' });
+      rowsForList.push({
+        ...row,
+        Student: canonicalDisplay,
+        originalStudentName:
+          resolved && row.Student !== resolved.fullName ? row.Student : undefined,
+        source: 'excel',
+      });
     }
 
     // 2. Newly graded Lab Submission tasks for selectedGrade
@@ -271,10 +312,52 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
           (categoryFilter === 'ALL' || r.Category === categoryFilter) &&
           (!q ||
             r.Student.toLowerCase().includes(q) ||
+            (r.originalStudentName && r.originalStudentName.toLowerCase().includes(q)) ||
             r.Task.toLowerCase().includes(q))
       ),
+      mergedNamePairs: Array.from(mergedPairsMap.entries()),
+      unmatchedExcelNames: Array.from(unmatchedNamesSet.values()).sort(),
     };
   }, [state, selectedGrade, categoryFilter, searchQuery]);
+
+  const handleLinkUnmatchedExcelName = (rawName: string, studentKey: string) => {
+    if (!studentKey) return;
+    const student = state.rosters[selectedGrade].find((s) => s.key === studentKey);
+    if (!student) return;
+    onUpdateState((prev) => ({
+      ...prev,
+      aliases: {
+        ...prev.aliases,
+        [normalizeAliasKey(`${rawName} ${selectedGrade}`)]: studentKey,
+      },
+    }));
+    onNotify(`Merged "${rawName}" into "${student.fullName}" permanently.`, 'success');
+  };
+
+  const handleUnifyWorkbookNames = () => {
+    let renamedCount = 0;
+    onUpdateState((prev) => {
+      const nextRows = prev.marksLogRows.map((row) => {
+        const g = detectGradeFromString(row.Grade);
+        if (!g) return row;
+        const resolved = resolveMarksLogStudent(row.Student, prev.rosters[g] || [], prev.aliases, g);
+        if (resolved && row.Student !== resolved.fullName) {
+          renamedCount++;
+          return { ...row, Student: resolved.fullName };
+        }
+        return row;
+      });
+      return { ...prev, marksLogRows: nextRows };
+    });
+    if (renamedCount > 0) {
+      onNotify(
+        `Standardized ${renamedCount} Marks Log row(s) to match your Schoology roster full names (no marks deleted).`,
+        'success'
+      );
+    } else {
+      onNotify('All matched Marks Log rows already use Schoology full names.', 'info');
+    }
+  };
 
   // Compute summary stats
   const summaryStats = useMemo(() => {
@@ -458,6 +541,61 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
           </div>
         </div>
 
+        {(mergedNamePairs.length > 0 || unmatchedExcelNames.length > 0) && (
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-blue-50/50 dark:bg-blue-950/20 space-y-2.5 text-xs">
+            {mergedNamePairs.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200">
+                  <GitMerge className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                  <span>
+                    Auto-merged <strong>{mergedNamePairs.length}</strong> short-name{' '}
+                    {mergedNamePairs.length === 1 ? 'row' : 'rows'} with your Grade{' '}
+                    {selectedGrade.slice(1)} Schoology roster (no marks were deleted).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleUnifyWorkbookNames}
+                  className="px-2.5 py-1 text-xs font-medium rounded-md border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 cursor-pointer whitespace-nowrap"
+                >
+                  Save Unified Names to Marks Log
+                </button>
+              </div>
+            )}
+
+            {unmatchedExcelNames.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <span className="text-amber-800 dark:text-amber-300 font-medium">
+                  Unmatched Excel {unmatchedExcelNames.length === 1 ? 'name' : 'names'} — link to Schoology student:
+                </span>
+                {unmatchedExcelNames.map((rawName) => (
+                  <label
+                    key={rawName}
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200"
+                  >
+                    <span className="font-medium">&ldquo;{rawName}&rdquo;</span>
+                    <span className="text-slate-400">→</span>
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        if (e.target.value) handleLinkUnmatchedExcelName(rawName, e.target.value);
+                      }}
+                      className="text-xs bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                    >
+                      <option value="">Select…</option>
+                      {state.rosters[selectedGrade].map((s) => (
+                        <option key={s.key} value={s.key}>
+                          {s.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {taskColumns.length === 0 ? (
           <div className="py-14 px-6 text-center">
             <FileSpreadsheet className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
@@ -596,8 +734,20 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
                     <td className="py-2 px-4 font-mono text-slate-600 dark:text-slate-400">
                       {row.Grade}
                     </td>
-                    <td className="py-2 px-4 font-medium text-slate-900 dark:text-slate-100">
+                    <td
+                      className="py-2 px-4 font-medium text-slate-900 dark:text-slate-100"
+                      title={
+                        row.originalStudentName
+                          ? `Merged from Excel name "${row.originalStudentName}"`
+                          : undefined
+                      }
+                    >
                       {row.Student}
+                      {row.originalStudentName && (
+                        <span className="ml-1.5 text-[11px] font-normal text-slate-400 dark:text-slate-500">
+                          ({row.originalStudentName})
+                        </span>
+                      )}
                     </td>
                     <td className="py-2 px-4 text-slate-600 dark:text-slate-400">{row.Category}</td>
                     <td className="py-2 px-4 text-slate-800 dark:text-slate-200">{row.Task}</td>

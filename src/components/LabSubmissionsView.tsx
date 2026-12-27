@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   AssessmentCategory,
+  CoreValueIndicatorScores,
   Grade,
   GRADES,
   GraderState,
@@ -360,6 +361,32 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
         ...existing,
         rubric,
         score100,
+        gradedAt: new Date().toISOString(),
+      };
+      return {
+        ...prev,
+        taskMeta: ensureTaskMeta(prev, { mode: 'rubric' }),
+        labGrades: {
+          ...prev.labGrades,
+          [selectedTaskFolder]: taskGrades,
+        },
+      };
+    });
+  };
+
+  const setStudentCvIndicators = (
+    studentKey: string,
+    cvIndicators: CoreValueIndicatorScores,
+    score100: number
+  ) => {
+    if (!selectedTaskFolder) return;
+    onUpdateState((prev) => {
+      const taskGrades = { ...(prev.labGrades[selectedTaskFolder] || {}) };
+      const existing = taskGrades[studentKey] || { score100: null };
+      taskGrades[studentKey] = {
+        ...existing,
+        cvIndicators,
+        score100: score100 > 0 ? score100 : null,
         gradedAt: new Date().toISOString(),
       };
       return {
@@ -1302,14 +1329,19 @@ export const LabSubmissionsView: React.FC<LabSubmissionsViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Inline 4-Criterion ICT Core Values Rubric Drawer */}
+                    {/* Inline ICT Core Values Rubric Drawer (Quick /16 or Full 5x4 CV /100) */}
                     {isExpanded && (
                       <RubricGrader
                         studentName={row.student.fullName}
+                        band="igcse"
                         rubric={gradeObj?.rubric}
+                        cvIndicators={gradeObj?.cvIndicators}
                         notes={gradeObj?.notes}
                         onChangeRubric={(rubric, score100) =>
                           setStudentRubric(row.student.key, rubric, score100)
+                        }
+                        onChangeCvIndicators={(indicators, score100) =>
+                          setStudentCvIndicators(row.student.key, indicators, score100)
                         }
                         onChangeNotes={(notes) => setStudentNotes(row.student.key, notes)}
                         onNextStudent={

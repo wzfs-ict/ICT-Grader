@@ -217,10 +217,15 @@ export function mergeGraderStates(
   for (const a of older.notebookAssessments || []) ingestAssessment(a, false);
   for (const a of newer.notebookAssessments || []) ingestAssessment(a, true);
 
-  // 7. Marks Log Rows (deduplicated union preserving all existing rows)
+  // 7. Marks Log Rows (deduplicated union preserving all existing rows, roster-aware)
   const mergedMarks = mergeMarksLogRows(
     newer.marksLogRows || [],
-    older.marksLogRows || []
+    older.marksLogRows || [],
+    {
+      updateExisting: false,
+      rosters: mergedRosters,
+      aliases,
+    }
   ).merged;
 
   // 8. Schoology Exports, Task Overrides, Dismissals (union)
@@ -243,6 +248,36 @@ export function mergeGraderStates(
   const uploadLogs =
     newer.uploadLogs.length > 0 ? newer.uploadLogs : older.uploadLogs;
 
+  // 10. Optional Junior School rosters (G2–G5) & Core Values 5x4 score sheets (non-destructive merge)
+  const juniorRosters: GraderState['juniorRosters'] = {
+    ...(older.juniorRosters || {}),
+    ...(newer.juniorRosters || {}),
+  };
+
+  const cvSheetMap = new Map<string, NonNullable<GraderState['coreValuesSheets']>[number]>();
+  for (const s of older.coreValuesSheets || []) {
+    cvSheetMap.set(s.id, { ...s, entries: { ...(s.entries || {}) } });
+  }
+  for (const s of newer.coreValuesSheets || []) {
+    const existing = cvSheetMap.get(s.id);
+    if (!existing) {
+      cvSheetMap.set(s.id, { ...s, entries: { ...(s.entries || {}) } });
+    } else {
+      const mergedEntries = { ...(existing.entries || {}) };
+      for (const [sk, entry] of Object.entries(s.entries || {})) {
+        const prev = mergedEntries[sk];
+        if (!prev || toTimestamp(entry.updatedAt) >= toTimestamp(prev.updatedAt)) {
+          mergedEntries[sk] = entry;
+        }
+      }
+      cvSheetMap.set(s.id, {
+        ...existing,
+        ...s,
+        entries: mergedEntries,
+      });
+    }
+  }
+
   return {
     version: Math.max(local.version || 1, cloud.version || 1),
     rosters: mergedRosters,
@@ -259,6 +294,8 @@ export function mergeGraderStates(
     schoologyExports,
     entryTaskOverrides,
     dismissedUploadIds,
+    juniorRosters,
+    coreValuesSheets: Array.from(cvSheetMap.values()),
     lastUpdatedAt: new Date().toISOString(),
   };
 }

@@ -692,3 +692,172 @@ export function getStudentDisplayName(student: SchoologyStudent): string {
   }
   return `${student.firstName} ${student.lastName}`.trim() || student.fullName;
 }
+
+/**
+ * Resolve a student name from AY2026-27_Marks_Log.xlsx (often a short first/called name
+ * like "Roy", "Noah", "Diane", or "Stephanie") to its canonical student record in the
+ * matching grade's Schoology roster so Marks History and Excel deduplication merge them
+ * into a single row instead of showing duplicates.
+ *
+ * Designed conservatively so genuinely unmatched students (or ambiguous same-first-name
+ * pairs) are left unmerged rather than attached to the wrong person.
+ */
+export function resolveMarksLogStudent(
+  rawName: string,
+  gradeRoster: SchoologyStudent[],
+  aliases: Record<string, string>,
+  grade?: Grade | null
+): SchoologyStudent | null {
+  const trimmed = rawName.trim();
+  if (!trimmed || gradeRoster.length === 0) return null;
+
+  const normRaw = normalizeText(trimmed);
+  if (!normRaw) return null;
+
+  // 1. Exact fullName match
+  const exactFull = gradeRoster.find((s) => normalizeText(s.fullName) === normRaw);
+  if (exactFull) return exactFull;
+
+  // 2. Direct / canonical ID match
+  const canonRaw = canonicalStudentId(trimmed);
+  const byId = gradeRoster.find((s) => {
+    const uid = s.uniqueUserId.trim().toLowerCase();
+    const nid = (s.newId || '').trim().toLowerCase();
+    const rawLow = trimmed.toLowerCase();
+    if ((uid && uid === rawLow) || (nid && nid === rawLow)) return true;
+    if (canonRaw && canonRaw.includes(':')) {
+      return (
+        canonicalStudentId(s.uniqueUserId) === canonRaw ||
+        (s.newId ? canonicalStudentId(s.newId) === canonRaw : false)
+      );
+    }
+    return false;
+  });
+  if (byId) return byId;
+
+  // 3. Confirmed Alias Memory (check exact raw string, normalized raw, and raw + grade)
+  const aliasCandidates = [
+    normalizeAliasKey(trimmed),
+    normRaw,
+    grade ? normalizeAliasKey(`${trimmed} ${grade}`) : '',
+  ].filter(Boolean);
+  for (const key of aliasCandidates) {
+    const mappedKey = aliases[key];
+    if (mappedKey) {
+      const found = gradeRoster.find((s) => s.key === mappedKey);
+      if (found) return found;
+    }
+  }
+
+  // Also check if any existing alias entry whose cleaned name matches normRaw points to a student in this grade
+  const aliasHits = new Set<string>();
+  for (const [aKey, studentKey] of Object.entries(aliases)) {
+    if (!gradeRoster.some((s) => s.key === studentKey)) continue;
+    const cleanedAlias = stripGradeTokens(aKey);
+    if (cleanedAlias === normRaw) {
+      aliasHits.add(studentKey);
+    } else {
+      const parsed = parseStructuredLabTag(aKey);
+      if (parsed && normalizeText(parsed.calledName) === normRaw) {
+        aliasHits.add(studentKey);
+      }
+    }
+  }
+  if (aliasHits.size === 1) {
+    const onlyKey = Array.from(aliasHits)[0];
+    const found = gradeRoster.find((s) => s.key === onlyKey);
+    if (found) return found;
+  }
+
+  // 4. Unique match on firstName, calledName, masterFullName, parenthesized nickname, or full-name variant
+  const directShortMatches = gradeRoster.filter((s) => {
+    const nicks = [
+      ...extractParenthesizedNames(s.firstName),
+      ...extractParenthesizedNames(s.fullName),
+      ...extractParenthesizedNames(s.masterFullName),
+    ];
+    const firstNoParens = normalizeText(s.firstName.replace(/\([^)]*\)/g, ' '));
+    const fullNoParens = normalizeText(s.fullName.replace(/\([^)]*\)/g, ' '));
+    const calledLast =
+      s.calledName && s.lastName ? normalizeText(`${s.calledName} ${s.lastName}`) : '';
+    const lastFirst = normalizeText(`${s.lastName} ${s.firstName}`);
+    const firstWords = firstNoParens.split(' ').filter((w) => w.length >= 2);
+    const emailTokens = [
+      ...extractHandleTokens(s.email),
+      ...(s.uniqueUserId.includes('@') ? extractHandleTokens(s.uniqueUserId) : []),
+    ];
+
+    return (
+      normalizeText(s.firstName) === normRaw ||
+      firstNoParens === normRaw ||
+      fullNoParens === normRaw ||
+      lastFirst === normRaw ||
+      normalizeText(s.calledName || '') === normRaw ||
+      normalizeText(s.masterFullName || '') === normRaw ||
+      (calledLast !== '' && calledLast === normRaw) ||
+      nicks.includes(normRaw) ||
+      (normRaw.length >= 3 && firstWords.includes(normRaw)) ||
+      (normRaw.length >= 3 && emailTokens.includes(normRaw))
+    );
+  });
+  if (directShortMatches.length === 1) {
+    return directShortMatches[0];
+  }
+
+  // 5. Close single-name spelling match (e.g. "Stephanie" <-> "Stephie STEFANIA PETRIARIU", "Silvia" <-> "Shilvia Choi")
+  const rawTokens = normRaw.split(' ').filter((t) => t.length >= 2);
+  if (rawTokens.length === 1 && normRaw.length >= 4) {
+    let bestStudent: SchoologyStudent | null = null;
+    let bestSim = 0;
+    let secondBestSim = 0;
+
+    for (const s of gradeRoster) {
+      const candidateTokens = new Set<string>();
+      const addTok = (val?: string) => {
+        if (!val) return;
+        for (const t of normalizeText(val).split(' ')) {
+          if (t.length >= 4) candidateTokens.add(t);
+        }
+      };
+      addTok(s.firstName);
+      addTok(s.calledName);
+      for (const n of extractParenthesizedNames(s.fullName)) addTok(n);
+      for (const n of extractParenthesizedNames(s.masterFullName)) addTok(n);
+      // Include middle names (all tokens of fullName except last token when multiple)
+      const fullToks = normalizeText(s.fullName).split(' ').filter((t) => t.length >= 4);
+      if (fullToks.length >= 3) {
+        for (let i = 0; i < fullToks.length - 1; i++) {
+          candidateTokens.add(fullToks[i]);
+        }
+      }
+
+      let studentBest = 0;
+      for (const tok of candidateTokens) {
+        const sim = similarity(normRaw, tok);
+        if (sim > studentBest) studentBest = sim;
+      }
+
+      if (studentBest > bestSim) {
+        secondBestSim = bestSim;
+        bestSim = studentBest;
+        bestStudent = s;
+      } else if (studentBest > secondBestSim) {
+        secondBestSim = studentBest;
+      }
+    }
+
+    if (bestStudent && bestSim >= 0.75 && bestSim - secondBestSim >= 0.15) {
+      return bestStudent;
+    }
+  }
+
+  // 6. Multi-word fuzzy match (e.g. "Shilvia Choi" or swapped "LI Roy")
+  if (rawTokens.length >= 2) {
+    const res = matchRawStudentName(trimmed, gradeRoster, aliases, grade);
+    if (res.student && res.confidence >= 88 && !res.needsConfirmation) {
+      return res.student;
+    }
+  }
+
+  return null;
+}

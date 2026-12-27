@@ -8,7 +8,11 @@ import {
   SchoologyStudent,
   UploadLogEntry,
 } from '../types/grader';
-import { detectGradeFromString, normalizeText } from './matching';
+import {
+  detectGradeFromString,
+  normalizeText,
+  resolveMarksLogStudent,
+} from './matching';
 import { sumRubric } from './rubric';
 
 /**
@@ -332,7 +336,11 @@ export function collectAllLiveMarksLogRows(
 export function mergeMarksLogRows(
   existingRows: MarksLogRow[],
   newRows: MarksLogRow[],
-  options?: { updateExisting?: boolean }
+  options?: {
+    updateExisting?: boolean;
+    rosters?: Record<Grade, SchoologyStudent[]>;
+    aliases?: Record<string, string>;
+  }
 ): {
   merged: MarksLogRow[];
   preservedCount: number;
@@ -341,18 +349,31 @@ export function mergeMarksLogRows(
   skippedDuplicates: number;
 } {
   const updateExisting = options?.updateExisting ?? true;
-  const makeKey = (row: MarksLogRow) =>
-    `${(detectGradeFromString(row.Grade) || row.Grade).trim().toLowerCase()}::${normalizeText(
-      row.Student
-    )}::${normalizeText(row.Task)}`;
+  const rosters = options?.rosters;
+  const aliases = options?.aliases || {};
+
+  const resolveCanonicalName = (row: MarksLogRow, normalizedGrade: string): string => {
+    if (!rosters) return normalizeText(row.Student);
+    const g = detectGradeFromString(normalizedGrade);
+    if (!g) return normalizeText(row.Student);
+    const matched = resolveMarksLogStudent(row.Student, rosters[g] || [], aliases, g);
+    return matched ? normalizeText(matched.fullName) : normalizeText(row.Student);
+  };
+
+  const makeKey = (row: MarksLogRow) => {
+    const gradeKey = (detectGradeFromString(row.Grade) || row.Grade).trim().toLowerCase();
+    return `${gradeKey}::${resolveCanonicalName(row, gradeKey)}::${normalizeText(row.Task)}`;
+  };
 
   const keyToIndex = new Map<string, number>();
   const merged: MarksLogRow[] = [];
 
   for (const row of existingRows) {
     const k = makeKey(row);
-    keyToIndex.set(k, merged.length);
-    merged.push({ ...row });
+    if (!keyToIndex.has(k)) {
+      keyToIndex.set(k, merged.length);
+      merged.push({ ...row });
+    }
   }
 
   let appendedCount = 0;

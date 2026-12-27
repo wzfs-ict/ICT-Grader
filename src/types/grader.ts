@@ -75,8 +75,10 @@ export interface RubricScores {
 export interface StudentTaskGrade {
   /** Normalized /100 score for Schoology */
   score100: number | null;
-  /** Optional 4-criterion rubric breakdown */
+  /** Optional 4-criterion rubric breakdown (/16 -> /100 quick mode) */
   rubric?: RubricScores;
+  /** Optional full 5x4 ICT Core Values indicator scores (20 indicators × 5 = 100 pts = 20% CV weight) */
+  cvIndicators?: CoreValueIndicatorScores;
   /** Optional teacher notes */
   notes?: string;
   /** ISO timestamp when graded */
@@ -163,6 +165,10 @@ export interface GraderState {
   entryTaskOverrides?: Record<string, string>;
   /** Optional dismissed upload entry IDs (e.g. accidental wrong-folder duplicates) */
   dismissedUploadIds?: Record<string, boolean>;
+  /** Optional Junior School rosters (G2–G5) for ICT Core Values scoring */
+  juniorRosters?: Partial<Record<JuniorGrade, SchoologyStudent[]>>;
+  /** Saved 5x4 ICT Core Values score sheets (G2–G5 & G8–G10) */
+  coreValuesSheets?: CoreValuesSheet[];
   lastUpdatedAt: string;
 }
 
@@ -191,10 +197,46 @@ export interface HubLink {
   subLinks?: { label: string; url: string }[];
 }
 
+export type JuniorGrade = 'G2' | 'G3' | 'G4' | 'G5';
+export type CoreValuesGrade = JuniorGrade | Grade;
+export const JUNIOR_GRADES: JuniorGrade[] = ['G2', 'G3', 'G4', 'G5'];
+export const ALL_CV_GRADES: CoreValuesGrade[] = ['G2', 'G3', 'G4', 'G5', 'G8', 'G9', 'G10'];
+
+export type CoreValueBand = 'junior' | 'igcse';
+
+export type CoreValuePillarId =
+  | 'responsibility'
+  | 'respect'
+  | 'holistic'
+  | 'wisdom'
+  | 'selfExpression';
+
+/** Map of indicatorId (e.g. 'resp_1') -> score 1..5 (0 or missing = ungraded) */
+export type CoreValueIndicatorScores = Record<string, number>;
+
+export interface CoreValuesStudentEntry {
+  indicators: CoreValueIndicatorScores;
+  notes?: string;
+  updatedAt?: string;
+}
+
+export interface CoreValuesSheet {
+  id: string;
+  grade: CoreValuesGrade;
+  band: CoreValueBand;
+  taskName: string;
+  date: string; // YYYY-MM-DD
+  /** Map of studentKey -> indicator scores (1-5 each, 20 indicators = 100 pts = 20% CV weight) */
+  entries: Record<string, CoreValuesStudentEntry>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type ActiveTab =
   | 'submissions'
   | 'notebook'
   | 'history'
+  | 'coreValues'
   | 'roster'
   | 'export'
   | 'hub';

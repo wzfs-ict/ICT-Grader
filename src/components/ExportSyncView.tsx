@@ -196,8 +196,11 @@ export const ExportSyncView: React.FC<ExportSyncViewProps> = ({
   // Live AY2026-27_Marks_Log.xlsx merge preview (across all grades)
   const marksLogMergePreview = useMemo(() => {
     const newRows = allExportableTasks.flatMap((t) => t.marksLogRows);
-    return mergeMarksLogRows(state.marksLogRows, newRows);
-  }, [state.marksLogRows, allExportableTasks]);
+    return mergeMarksLogRows(state.marksLogRows, newRows, {
+      rosters: state.rosters,
+      aliases: state.aliases,
+    });
+  }, [state.marksLogRows, state.rosters, state.aliases, allExportableTasks]);
 
   const handleExportSchoologyCsv = () => {
     if (chosenTasks.length === 0) {
