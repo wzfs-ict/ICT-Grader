@@ -57,6 +57,7 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<'matrix' | 'rows'>('matrix');
+  const [showMergedPairs, setShowMergedPairs] = useState(false);
 
   const excelInputRef = useRef<HTMLInputElement>(null);
 
@@ -166,20 +167,25 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
         });
       }
 
-      const numScore = Number(row.Score);
+      const rawScoreStr = String(row.Score ?? '').trim();
+      const numScore = Number(rawScoreStr);
       const numOut = Number(row.Out_of);
       const pct100 =
-        !Number.isNaN(numScore) && !Number.isNaN(numOut) && numOut > 0
+        rawScoreStr !== '' && !Number.isNaN(numScore) && !Number.isNaN(numOut) && numOut > 0
           ? Math.round((numScore / numOut) * 100)
           : null;
 
-      cells.set(`${normStudent}::${normTask}`, {
-        score: row.Score,
-        outOf: row.Out_of,
-        pct100,
-        notes: row.Notes,
-        source: 'excel',
-      });
+      const cellKey = `${normStudent}::${normTask}`;
+      const existingCell = cells.get(cellKey);
+      if (!existingCell || (existingCell.pct100 === null && pct100 !== null)) {
+        cells.set(cellKey, {
+          score: row.Score,
+          outOf: row.Out_of,
+          pct100,
+          notes: row.Notes,
+          source: 'excel',
+        });
+      }
       rowsForList.push({
         ...row,
         Student: canonicalDisplay,
@@ -544,22 +550,41 @@ export const MarksHistoryView: React.FC<MarksHistoryViewProps> = ({
         {(mergedNamePairs.length > 0 || unmatchedExcelNames.length > 0) && (
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-blue-50/50 dark:bg-blue-950/20 space-y-2.5 text-xs">
             {mergedNamePairs.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200">
-                  <GitMerge className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                  <span>
-                    Auto-merged <strong>{mergedNamePairs.length}</strong> short-name{' '}
-                    {mergedNamePairs.length === 1 ? 'row' : 'rows'} with your Grade{' '}
-                    {selectedGrade.slice(1)} Schoology roster (no marks were deleted).
-                  </span>
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-blue-900 dark:text-blue-200">
+                    <GitMerge className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <span>
+                      Auto-merged <strong>{mergedNamePairs.length}</strong> duplicate{' '}
+                      {mergedNamePairs.length === 1 ? 'name' : 'names'} into your Grade{' '}
+                      {selectedGrade.slice(1)} Schoology roster (no marks were deleted).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowMergedPairs((v) => !v)}
+                      className="text-blue-700 dark:text-blue-300 underline hover:opacity-80 cursor-pointer"
+                    >
+                      {showMergedPairs ? 'Hide pairs' : 'Show pairs'}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleUnifyWorkbookNames}
+                    className="px-2.5 py-1 text-xs font-medium rounded-md border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 cursor-pointer whitespace-nowrap"
+                  >
+                    Save Unified Names to Marks Log
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleUnifyWorkbookNames}
-                  className="px-2.5 py-1 text-xs font-medium rounded-md border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 cursor-pointer whitespace-nowrap"
-                >
-                  Save Unified Names to Marks Log
-                </button>
+                {showMergedPairs && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 pl-6 text-[11px] text-blue-800 dark:text-blue-300">
+                    {mergedNamePairs.map(([raw, canonical]) => (
+                      <span key={raw}>
+                        <span className="opacity-75">{raw}</span> →{' '}
+                        <span className="font-medium">{canonical}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

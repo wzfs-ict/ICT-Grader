@@ -773,13 +773,15 @@ export function resolveMarksLogStudent(
   const directShortMatches = gradeRoster.filter((s) => {
     const nicks = [
       ...extractParenthesizedNames(s.firstName),
+      ...extractParenthesizedNames(s.lastName),
       ...extractParenthesizedNames(s.fullName),
       ...extractParenthesizedNames(s.masterFullName),
     ];
     const firstNoParens = normalizeText(s.firstName.replace(/\([^)]*\)/g, ' '));
+    const lastNoParens = normalizeText(s.lastName.replace(/\([^)]*\)/g, ' '));
     const fullNoParens = normalizeText(s.fullName.replace(/\([^)]*\)/g, ' '));
     const calledLast =
-      s.calledName && s.lastName ? normalizeText(`${s.calledName} ${s.lastName}`) : '';
+      s.calledName && lastNoParens ? normalizeText(`${s.calledName} ${lastNoParens}`) : '';
     const lastFirst = normalizeText(`${s.lastName} ${s.firstName}`);
     const firstWords = firstNoParens.split(' ').filter((w) => w.length >= 2);
     const emailTokens = [
@@ -804,8 +806,129 @@ export function resolveMarksLogStudent(
     return directShortMatches[0];
   }
 
-  // 5. Close single-name spelling match (e.g. "Stephanie" <-> "Stephie STEFANIA PETRIARIU", "Silvia" <-> "Shilvia Choi")
+  // 5. Distinct multi-token exact subset & given+surname matching
+  // Handles:
+  //   "Enzo Carussi"          -> "Enzo ENZO HERVE CARUSSI" (100% token subset)
+  //   "Leo Song"              -> "Leo RIHI SONG"           (100% token subset)
+  //   "Jihu (Kim Jihu)"       -> "Jihu Kim"                (100% token subset; avoids "Marcus Jihu Park")
+  //   "Ben (Gyuwon Ko)"       -> "Ben Ko"                  (given "ben" + surname "ko")
+  //   "Oscar (Kim Beomgeun)"  -> "Oscar Kim"               (given "oscar" + surname "kim")
+  //   "Lucas (Lee Yejun)"     -> "Lucas Lee"               (given "lucas" + surname "lee")
+  //   "Sehyun Park (Kai)"     -> "Kai Park"                (given "kai" + surname "park")
   const rawTokens = normRaw.split(' ').filter((t) => t.length >= 2);
+  const distinctRawTokens = Array.from(new Set(rawTokens));
+
+  if (distinctRawTokens.length >= 2) {
+    const rawInsideParens = extractParenthesizedNames(trimmed).flatMap((p) =>
+      p.split(' ').filter((t) => t.length >= 2)
+    );
+    const rawOutsideParens = normalizeText(trimmed.replace(/\([^)]*\)/g, ' '))
+      .split(' ')
+      .filter((t) => t.length >= 2);
+
+    const buildStudentTokenSets = (s: SchoologyStudent) => {
+      const fullTokens = new Set<string>();
+      const givenTokens = new Set<string>();
+      const lastTokens = new Set<string>();
+
+      const addTo = (set: Set<string>, val?: string) => {
+        if (!val) return;
+        for (const t of normalizeText(val).split(' ')) {
+          if (t.length >= 2) set.add(t);
+        }
+      };
+
+      addTo(fullTokens, s.fullName);
+      addTo(fullTokens, s.firstName);
+      addTo(fullTokens, s.lastName);
+      addTo(fullTokens, s.calledName);
+      addTo(fullTokens, s.masterFullName);
+      for (const tok of extractHandleTokens(s.email)) fullTokens.add(tok);
+      if (s.uniqueUserId.includes('@')) {
+        for (const tok of extractHandleTokens(s.uniqueUserId)) fullTokens.add(tok);
+      }
+
+      addTo(givenTokens, s.firstName);
+      addTo(givenTokens, s.calledName);
+      for (const n of [
+        ...extractParenthesizedNames(s.firstName),
+        ...extractParenthesizedNames(s.lastName),
+        ...extractParenthesizedNames(s.fullName),
+        ...extractParenthesizedNames(s.masterFullName),
+      ]) {
+        addTo(givenTokens, n);
+        addTo(fullTokens, n);
+      }
+
+      const lastClean = normalizeText(s.lastName.replace(/\([^)]*\)/g, ' '));
+      if (lastClean) {
+        for (const t of lastClean.split(' ')) {
+          if (t.length >= 2) lastTokens.add(t);
+        }
+      } else {
+        const fullCleanToks = normalizeText(s.fullName.replace(/\([^)]*\)/g, ' '))
+          .split(' ')
+          .filter((t) => t.length >= 2);
+        if (fullCleanToks.length >= 2) {
+          lastTokens.add(fullCleanToks[fullCleanToks.length - 1]);
+        }
+      }
+
+      // If fullName has >= 2 words and givenTokens has no overlap with outside/inside, keep first word of fullName too
+      const fullWords = normalizeText(s.fullName.replace(/\([^)]*\)/g, ' '))
+        .split(' ')
+        .filter((t) => t.length >= 2);
+      if (fullWords.length >= 1) givenTokens.add(fullWords[0]);
+
+      return { fullTokens, givenTokens, lastTokens };
+    };
+
+    const scored = gradeRoster.map((s) => {
+      const { fullTokens, givenTokens, lastTokens } = buildStudentTokenSets(s);
+      const matchedDistinct = distinctRawTokens.filter((t) => fullTokens.has(t));
+      const allRawMatched = matchedDistinct.length === distinctRawTokens.length;
+      const hasGivenMatch = distinctRawTokens.some((t) => givenTokens.has(t));
+      const hasLastMatch = distinctRawTokens.some((t) => lastTokens.has(t));
+      // Extra tie-break signal: does the raw outside/inside text hit a given token directly?
+      const outsideOrInsideGivenHit =
+        rawOutsideParens.some((t) => givenTokens.has(t)) ||
+        rawInsideParens.some((t) => givenTokens.has(t));
+
+      return {
+        student: s,
+        matchedCount: matchedDistinct.length,
+        allRawMatched,
+        hasGivenMatch,
+        hasLastMatch,
+        outsideOrInsideGivenHit,
+      };
+    });
+
+    // 5a. Every distinct token from rawName appears in this student's record
+    const fullSubsetMatches = scored.filter((c) => c.allRawMatched);
+    if (fullSubsetMatches.length === 1) {
+      return fullSubsetMatches[0].student;
+    }
+
+    // 5b. Both a given-name/nickname token AND a surname token match (e.g. "Oscar (Kim Beomgeun)" -> "Oscar Kim")
+    const givenAndLastMatches = scored.filter(
+      (c) => c.hasGivenMatch && c.hasLastMatch && c.matchedCount >= 2
+    );
+    if (givenAndLastMatches.length === 1) {
+      return givenAndLastMatches[0].student;
+    }
+    if (givenAndLastMatches.length > 1) {
+      givenAndLastMatches.sort((a, b) => {
+        if (b.matchedCount !== a.matchedCount) return b.matchedCount - a.matchedCount;
+        return Number(b.outsideOrInsideGivenHit) - Number(a.outsideOrInsideGivenHit);
+      });
+      if (givenAndLastMatches[0].matchedCount > givenAndLastMatches[1].matchedCount) {
+        return givenAndLastMatches[0].student;
+      }
+    }
+  }
+
+  // 6. Close single-name spelling match (e.g. "Stephanie" <-> "Stephie STEFANIA PETRIARIU", "Silvia" <-> "Shilvia Choi")
   if (rawTokens.length === 1 && normRaw.length >= 4) {
     let bestStudent: SchoologyStudent | null = null;
     let bestSim = 0;
@@ -821,6 +944,8 @@ export function resolveMarksLogStudent(
       };
       addTok(s.firstName);
       addTok(s.calledName);
+      for (const n of extractParenthesizedNames(s.firstName)) addTok(n);
+      for (const n of extractParenthesizedNames(s.lastName)) addTok(n);
       for (const n of extractParenthesizedNames(s.fullName)) addTok(n);
       for (const n of extractParenthesizedNames(s.masterFullName)) addTok(n);
       // Include middle names (all tokens of fullName except last token when multiple)
@@ -851,10 +976,10 @@ export function resolveMarksLogStudent(
     }
   }
 
-  // 6. Multi-word fuzzy match (e.g. "Shilvia Choi" or swapped "LI Roy")
+  // 7. Multi-word fuzzy match fallback (e.g. slight spelling difference in first or last name)
   if (rawTokens.length >= 2) {
     const res = matchRawStudentName(trimmed, gradeRoster, aliases, grade);
-    if (res.student && res.confidence >= 88 && !res.needsConfirmation) {
+    if (res.student && res.confidence >= 91) {
       return res.student;
     }
   }
