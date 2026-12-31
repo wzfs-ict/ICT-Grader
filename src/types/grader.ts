@@ -226,6 +226,8 @@ export interface CoreValuesSheet {
   band: CoreValueBand;
   taskName: string;
   date: string; // YYYY-MM-DD
+  /** Optional linked Notebook & Exams assessment ID kept in sync when rubric marks are sharpened */
+  linkedNotebookAssessmentId?: string;
   /** Map of studentKey -> indicator scores (1-5 each, 20 indicators = 100 pts = 20% CV weight) */
   entries: Record<string, CoreValuesStudentEntry>;
   createdAt: string;

@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ClipboardCopy,
+  ClipboardList,
   Download,
   FileSpreadsheet,
   HeartHandshake,
@@ -21,8 +22,10 @@ import {
   Grade,
   GraderState,
   JuniorGrade,
+  NotebookAssessment,
   SchoologyStudent,
 } from '../types/grader';
+import { ClassNotesPanel } from './ClassNotesPanel';
 import {
   buildCoreValuesScoreSheetCsv,
   buildSummitTrailCoreValuesPrompt,
@@ -48,9 +51,10 @@ interface CoreValuesViewProps {
   state: GraderState;
   onUpdateState: (updater: (prev: GraderState) => GraderState) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning') => void;
+  openNotesNonce?: number;
 }
 
-type CvSubTab = 'score' | 'profile' | 'rubric';
+type CvSubTab = 'score' | 'notes' | 'profile' | 'rubric';
 
 function isJuniorGrade(g: CoreValuesGrade): g is JuniorGrade {
   return g === 'G2' || g === 'G3' || g === 'G4' || g === 'G5';
@@ -60,9 +64,10 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
   state,
   onUpdateState,
   onNotify,
+  openNotesNonce,
 }) => {
-  const [selectedGrade, setSelectedGrade] = useState<CoreValuesGrade>('G9');
-  const [subTab, setSubTab] = useState<CvSubTab>('score');
+  const [selectedGrade, setSelectedGrade] = useState<CoreValuesGrade>('G10');
+  const [subTab, setSubTab] = useState<CvSubTab>(openNotesNonce ? 'notes' : 'score');
   const [selectedSheetId, setSelectedSheetId] = useState<string>('');
   const [activeStudentKey, setActiveStudentKey] = useState<string>('');
   const [newTaskName, setNewTaskName] = useState('');
@@ -70,6 +75,12 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [rubricBandPreview, setRubricBandPreview] = useState<CoreValueBand>('igcse');
+
+  useEffect(() => {
+    if (openNotesNonce && openNotesNonce > 0) {
+      setSubTab('notes');
+    }
+  }, [openNotesNonce]);
 
   const csvScoreSheetRef = useRef<HTMLInputElement>(null);
   const juniorRosterRef = useRef<HTMLInputElement>(null);
@@ -144,63 +155,179 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
     onNotify('Removed Core Values sheet.', 'info');
   };
 
+  const syncLinkedNotebookEntry = (
+    prev: GraderState,
+    sheet: CoreValuesSheet,
+    studentKey: string,
+    score100: number | null,
+    notes?: string
+  ): NotebookAssessment[] => {
+    if (!sheet.linkedNotebookAssessmentId) return prev.notebookAssessments;
+    return prev.notebookAssessments.map((a) => {
+      if (a.id !== sheet.linkedNotebookAssessmentId) return a;
+      const prevEntry = a.entries[studentKey] || { rawScore: null, notes: '' };
+      return {
+        ...a,
+        entries: {
+          ...a.entries,
+          [studentKey]: {
+            rawScore: score100,
+            notes: notes !== undefined ? notes : prevEntry.notes,
+          },
+        },
+      };
+    });
+  };
+
   const updateStudentIndicator = (
     sheetId: string,
     studentKey: string,
     indicatorId: string,
     val: number
   ) => {
-    onUpdateState((prev) => ({
-      ...prev,
-      coreValuesSheets: (prev.coreValuesSheets || []).map((s) => {
-        if (s.id !== sheetId) return s;
-        const cur = s.entries[studentKey] || { indicators: {} };
-        const nextIndicators: CoreValueIndicatorScores = {
-          ...cur.indicators,
-          [indicatorId]: val,
-        };
-        return {
-          ...s,
-          updatedAt: new Date().toISOString(),
-          entries: {
-            ...s.entries,
-            [studentKey]: {
-              ...cur,
-              indicators: nextIndicators,
-              updatedAt: new Date().toISOString(),
-            },
-          },
-        };
-      }),
-    }));
+    onUpdateState((prev) => {
+      const targetSheet = (prev.coreValuesSheets || []).find((s) => s.id === sheetId);
+      if (!targetSheet) return prev;
+      const cur = targetSheet.entries[studentKey] || { indicators: {} };
+      const nextIndicators: CoreValueIndicatorScores = {
+        ...cur.indicators,
+        [indicatorId]: val,
+      };
+      const nextTotal = computeTotalCv100(nextIndicators, targetSheet.band);
+
+      return {
+        ...prev,
+        coreValuesSheets: (prev.coreValuesSheets || []).map((s) =>
+          s.id !== sheetId
+            ? s
+            : {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                entries: {
+                  ...s.entries,
+                  [studentKey]: {
+                    ...cur,
+                    indicators: nextIndicators,
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+        ),
+        notebookAssessments: syncLinkedNotebookEntry(
+          prev,
+          targetSheet,
+          studentKey,
+          nextTotal,
+          cur.notes
+        ),
+      };
+    });
+  };
+
+  const updateStudentNote = (sheetId: string, studentKey: string, notes: string) => {
+    onUpdateState((prev) => {
+      const targetSheet = (prev.coreValuesSheets || []).find((s) => s.id === sheetId);
+      if (!targetSheet) return prev;
+      const cur = targetSheet.entries[studentKey] || { indicators: {} };
+      const currentScore = hasAnyCvScore(cur.indicators)
+        ? computeTotalCv100(cur.indicators, targetSheet.band)
+        : targetSheet.entries[studentKey]
+        ? 0
+        : null;
+
+      return {
+        ...prev,
+        coreValuesSheets: (prev.coreValuesSheets || []).map((s) =>
+          s.id !== sheetId
+            ? s
+            : {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                entries: {
+                  ...s.entries,
+                  [studentKey]: {
+                    ...cur,
+                    notes,
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+        ),
+        notebookAssessments: syncLinkedNotebookEntry(
+          prev,
+          targetSheet,
+          studentKey,
+          currentScore,
+          notes
+        ),
+      };
+    });
   };
 
   const applyStudentPreset = (sheetId: string, studentKey: string, score: number) => {
-    const nextIndicators: CoreValueIndicatorScores = {};
-    if (score > 0) {
-      for (const id of getAllIndicatorIds(band)) {
-        nextIndicators[id] = score;
+    onUpdateState((prev) => {
+      const targetSheet = (prev.coreValuesSheets || []).find((s) => s.id === sheetId);
+      if (!targetSheet) return prev;
+      const cur = targetSheet.entries[studentKey] || { indicators: {} };
+      const nextIndicators: CoreValueIndicatorScores = {};
+      if (score > 0) {
+        for (const id of getAllIndicatorIds(targetSheet.band)) {
+          nextIndicators[id] = score;
+        }
       }
-    }
+      const nextTotal = score > 0 ? computeTotalCv100(nextIndicators, targetSheet.band) : 0;
+
+      return {
+        ...prev,
+        coreValuesSheets: (prev.coreValuesSheets || []).map((s) =>
+          s.id !== sheetId
+            ? s
+            : {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                entries: {
+                  ...s.entries,
+                  [studentKey]: {
+                    ...cur,
+                    indicators: nextIndicators,
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+        ),
+        notebookAssessments: syncLinkedNotebookEntry(
+          prev,
+          targetSheet,
+          studentKey,
+          nextTotal,
+          cur.notes
+        ),
+      };
+    });
+  };
+
+  const handleSaveFromClassNotes = (payload: {
+    sheet: CoreValuesSheet;
+    notebookAssessment?: NotebookAssessment;
+  }) => {
     onUpdateState((prev) => ({
       ...prev,
-      coreValuesSheets: (prev.coreValuesSheets || []).map((s) => {
-        if (s.id !== sheetId) return s;
-        const cur = s.entries[studentKey] || { indicators: {} };
-        return {
-          ...s,
-          updatedAt: new Date().toISOString(),
-          entries: {
-            ...s.entries,
-            [studentKey]: {
-              ...cur,
-              indicators: nextIndicators,
-              updatedAt: new Date().toISOString(),
-            },
-          },
-        };
-      }),
+      coreValuesSheets: [payload.sheet, ...(prev.coreValuesSheets || [])],
+      notebookAssessments: payload.notebookAssessment
+        ? [payload.notebookAssessment, ...prev.notebookAssessments]
+        : prev.notebookAssessments,
     }));
+    setSelectedGrade(payload.sheet.grade);
+    setSelectedSheetId(payload.sheet.id);
+    const firstKey = Object.keys(payload.sheet.entries)[0] || '';
+    if (firstKey) setActiveStudentKey(firstKey);
+    setSubTab('score');
+    onNotify(
+      `Saved "${payload.sheet.taskName}" (${Object.keys(payload.sheet.entries).length} students)${
+        payload.notebookAssessment ? ' and synced to Marks Log & Schoology.' : '.'
+      } Sharpen any indicator below.`,
+      'success'
+    );
   };
 
   const handleImportJuniorRoster = async (file: File) => {
@@ -482,6 +609,15 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setSubTab('notes')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/70 cursor-pointer whitespace-nowrap"
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            Paste Notes → Marks
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setSubTab('score');
               setShowCreateForm((v) => !v);
@@ -517,6 +653,7 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
           {(
             [
               { id: 'score', label: 'Score a Task' },
+              { id: 'notes', label: 'Paste Notes → Marks' },
               { id: 'profile', label: 'Growth Profile' },
               { id: 'rubric', label: 'ICT Rubric Guide' },
             ] as { id: CvSubTab; label: string }[]
@@ -690,8 +827,10 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[620px] overflow-y-auto">
                   {gradeRoster.map((s) => {
-                    const stIndicators = activeSheet.entries[s.key]?.indicators;
+                    const stEntry = activeSheet.entries[s.key];
+                    const stIndicators = stEntry?.indicators;
                     const scored = hasAnyCvScore(stIndicators);
+                    const isExplicitZero = Boolean(stEntry && !scored);
                     const total = computeTotalCv100(stIndicators, band);
                     const isActive = activeStudent?.key === s.key;
                     return (
@@ -705,15 +844,24 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
                             : 'hover:bg-slate-50 dark:hover:bg-slate-800/40 text-slate-800 dark:text-slate-200'
                         }`}
                       >
-                        <span className="text-xs font-medium truncate">{s.fullName}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium truncate">{s.fullName}</div>
+                          {stEntry?.notes && (
+                            <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate mt-0.5">
+                              {stEntry.notes}
+                            </div>
+                          )}
+                        </div>
                         <span
                           className={`text-xs font-mono tabular-nums shrink-0 ${
                             scored
                               ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                              : isExplicitZero
+                              ? 'font-semibold text-amber-600 dark:text-amber-400'
                               : 'text-slate-400'
                           }`}
                         >
-                          {scored ? `${total}` : '—'}
+                          {scored ? `${total}` : isExplicitZero ? '0' : '—'}
                         </span>
                       </button>
                     );
@@ -764,6 +912,27 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
                         </span>
                       </div>
                     </div>
+                  </div>
+
+                  {/* Teacher Note / Synced Class Note bar */}
+                  <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                      Class / Marking Note:
+                    </span>
+                    <input
+                      type="text"
+                      value={activeEntry?.notes || ''}
+                      onChange={(e) =>
+                        updateStudentNote(activeSheet.id, activeStudent.key, e.target.value)
+                      }
+                      placeholder="Add observation (e.g. clean work, no notebook just paper)..."
+                      className="flex-1 min-w-[200px] px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                    />
+                    {activeSheet.linkedNotebookAssessmentId && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
+                        Live-synced to Marks Log
+                      </span>
+                    )}
                   </div>
 
                   <div className="p-4 space-y-3">
@@ -844,6 +1013,17 @@ export const CoreValuesView: React.FC<CoreValuesViewProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {/* Sub-tab: Paste Class Notes -> Marks */}
+      {subTab === 'notes' && (
+        <ClassNotesPanel
+          state={state}
+          selectedGrade={selectedGrade}
+          onChangeGrade={handleGradeChange}
+          onSaveToRubrics={handleSaveFromClassNotes}
+          onNotify={onNotify}
+        />
       )}
 
       {/* Sub-tab 2: Student Growth Profile */}

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookOpenCheck,
   CheckCircle2,
+  ClipboardList,
   Download,
   FileSpreadsheet,
   Plus,
@@ -33,6 +34,7 @@ interface NotebookExamsViewProps {
   onSaveMarksNow: () => void;
   onUpdateState: (updater: (prev: GraderState) => GraderState) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning') => void;
+  onOpenClassNotes?: () => void;
 }
 
 export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
@@ -45,6 +47,7 @@ export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
   onSaveMarksNow,
   onUpdateState,
   onNotify,
+  onOpenClassNotes,
 }) => {
   const [selectedId, setSelectedId] = useState<string>(
     state.notebookAssessments[0]?.id || ''
@@ -289,6 +292,17 @@ export const NotebookExamsView: React.FC<NotebookExamsViewProps> = ({
               ? 'Save to File Now'
               : 'Save to .xlsx Now'}
           </button>
+
+          {onOpenClassNotes && (
+            <button
+              type="button"
+              onClick={onOpenClassNotes}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/70 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <ClipboardList className="w-4 h-4" />
+              Paste Class Notes
+            </button>
+          )}
 
           <button
             type="button"

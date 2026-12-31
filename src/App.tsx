@@ -151,6 +151,7 @@ export default function App() {
     hasRealData && initialReal ? initialReal : createDemoState()
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>('submissions');
+  const [openNotesNonce, setOpenNotesNonce] = useState(0);
   const [hubLinks, setHubLinks] = useState<HubLink[]>(() => loadSavedHubLinks());
 
   const handleUpdateHubLinks = useCallback((next: HubLink[]) => {
@@ -906,6 +907,10 @@ export default function App() {
               onSaveMarksNow={handleSaveMarksNow}
               onUpdateState={handleUpdateState}
               onNotify={notify}
+              onOpenClassNotes={() => {
+                setOpenNotesNonce((n) => n + 1);
+                setActiveTab('coreValues');
+              }}
             />
           )}
 
@@ -922,6 +927,7 @@ export default function App() {
               state={state}
               onUpdateState={handleUpdateState}
               onNotify={notify}
+              openNotesNonce={openNotesNonce}
             />
           )}
 
